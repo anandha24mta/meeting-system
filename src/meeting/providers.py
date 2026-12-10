@@ -1,17 +1,92 @@
 """Provider transkripsi ASR. Interface: transcribe_chunk(path) -> str.
 
 TranscribeError tinggal di sini; transcribe.py mengimpor ulang agar jalur
-import lama (worker, test) tetap jalan.
+import lama (worker, test) tetap jalan. litellm diimpor malas (di konstruktor
+LiteLLMProvider), tidak pernah saat modul ini diimpor.
 """
 from __future__ import annotations
 
+import base64
+import os
 from pathlib import Path
+
+from . import config, media
+
+# Di bawah ukuran ini, kegagalan create_file boleh fallback ke inline base64.
+INLINE_FALLBACK_MAX_BYTES = 20 * 1024 * 1024
+INLINE_MAX_BYTES = INLINE_FALLBACK_MAX_BYTES
+
+_SILENCE_MSG = (
+    "audio nyaris hening total — tidak ada suara terdeteksi, transkripsi "
+    "dibatalkan (kemungkinan mic/sumber tidak menangkap apa pun)"
+)
 
 
 class TranscribeError(RuntimeError):
     def __init__(self, message: str = "", code=None):
         super().__init__(message)
         self.code = code
+
+
+def _raise_if_silent(chunk_path: Path) -> None:
+    from . import transcribe as _tr  # lambat: hindari import siklik modul
+
+    if _tr._is_silent(chunk_path):
+        raise TranscribeError(_SILENCE_MSG)
+
+
+def _resolve_key(explicit=None):
+    """Key gateway/provider tanpa pernah di-log: argumen eksplisit → config
+    (.env GEMINI/GOOGLE_GENAI) → env LLM_API_KEY hanya bila keduanya kosong."""
+    if explicit:
+        return explicit
+    key = config.api_key()
+    if key:
+        return key
+    return os.environ.get("LLM_API_KEY") or None
+
+
+def _is_rate_limited(exc: Exception) -> bool:
+    for attr in ("code", "status_code", "status"):
+        if getattr(exc, attr, None) == 429:
+            return True
+    text = str(exc).lower()
+    return "429" in text or "quota" in text or "rate limit" in text or "ratelimit" in text
+
+
+def _wrap_error(exc: Exception, context: str) -> TranscribeError:
+    """Rate error tetap terbaca '429' oleh worker (retry backoff)."""
+    if _is_rate_limited(exc):
+        return TranscribeError(f"429 rate-limit liteLLM ({context}): {exc}", code=429)
+    return TranscribeError(f"{context}: {exc}")
+
+
+def _file_id_of(uploaded) -> str | None:
+    if isinstance(uploaded, dict):
+        fid = uploaded.get("id") or uploaded.get("file_id")
+    else:
+        fid = getattr(uploaded, "id", None) or getattr(uploaded, "file_id", None)
+    return str(fid) if fid else None
+
+
+def _lite_response_text(resp) -> str:
+    try:
+        choices = resp["choices"] if isinstance(resp, dict) else resp.choices
+        message = choices[0]["message"] if isinstance(choices[0], dict) else choices[0].message
+        content = message["content"] if isinstance(message, dict) else message.content
+    except Exception:
+        return ""
+    if content is None:
+        return ""
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, dict):
+                parts.append(str(part.get("text") or part.get("content") or ""))
+            else:
+                parts.append(str(getattr(part, "text", "") or getattr(part, "content", "") or ""))
+        return "".join(parts)
+    return str(content)
 
 
 class DirectGeminiProvider:
@@ -29,11 +104,7 @@ class DirectGeminiProvider:
     def transcribe_chunk(self, chunk_path: Path) -> str:
         from . import transcribe as _tr  # lambat: hindari import siklik modul
 
-        if _tr._is_silent(chunk_path):
-            raise TranscribeError(
-                "audio nyaris hening total — tidak ada suara terdeteksi, transkripsi "
-                "dibatalkan (kemungkinan mic/sumber tidak menangkap apa pun)"
-            )
+        _raise_if_silent(chunk_path)
         client = self.client or _tr._make_client()
         mime_type = _tr._audio_mime_override(chunk_path)
         upload_kwargs = {"file": str(chunk_path)}
@@ -63,9 +134,110 @@ class DirectGeminiProvider:
                 pass  # best-effort; file Gemini expire otomatis 48 jam
 
 
-def get_provider(cfg: dict | None = None, client=None):
-    """Pilih provider dari cfg. Default commit ini: direct."""
+class LiteLLMProvider:
+    """Gemini lewat liteLLM Files API (Beta: create saja, tanpa poll/retrieve/
+    delete — file expire 48 jam di sisi provider, best-effort)."""
+
+    name = "litellm"
+
+    def __init__(self, cfg=None, *, model=None, litellm_module=None, api_key=None, client=None):
+        if isinstance(cfg, str):
+            model, cfg = cfg, {}
+        self.cfg = cfg or {}
+        self.model = model or self.cfg.get("litellm_model") or "gemini/gemini-2.5-flash"
+        if not str(self.model).startswith("gemini/"):
+            raise TranscribeError(
+                f"model liteLLM harus berawalan 'gemini/' (hanya Gemini yang diizinkan): {self.model!r}"
+            )
+        if litellm_module is not None:
+            self._litellm = litellm_module
+        else:
+            import litellm  # malas: ImportError dipropagasi ke factory/dispatch
+
+            self._litellm = litellm
+        self.api_key = _resolve_key(api_key)
+        self.api_base = os.environ.get("LLM_BASE_URL") or None
+
+    def _extra_kwargs(self) -> dict:
+        extra: dict = {}
+        if self.api_key:
+            extra["api_key"] = self.api_key
+        if self.api_base:
+            extra["api_base"] = self.api_base
+        return extra
+
+    def transcribe_chunk(self, chunk_path: Path) -> str:
+        from . import transcribe as _tr  # lambat: hindari import siklik modul
+
+        supports = getattr(self._litellm, "supports_audio_input", None)
+        if callable(supports):
+            try:
+                supported = supports(self.model)
+            except Exception as e:
+                raise _wrap_error(e, "liteLLM supports_audio_input gagal") from e
+            if supported is False:
+                raise TranscribeError(f"model liteLLM {self.model} tidak mendukung input audio")
+        _raise_if_silent(chunk_path)
+        if not self.api_key:
+            raise TranscribeError(
+                "API key Gemini tidak ditemukan. Isi GEMINI_API_KEY di .env "
+                "(salin dari .env.example)."
+            )
+        mime = _tr._audio_mime_override(chunk_path) or media.audio_mime(chunk_path) or "application/octet-stream"
+        data = Path(chunk_path).read_bytes()
+
+        file_part: dict | None = None
+        try:
+            uploaded = self._litellm.create_file(
+                file=(Path(chunk_path).name, data),
+                purpose="assistants",
+                custom_llm_provider="gemini",
+                **self._extra_kwargs(),
+            )
+            fid = _file_id_of(uploaded)
+            if fid:
+                file_part = {"file_id": fid, "format": mime}
+            elif len(data) > INLINE_FALLBACK_MAX_BYTES:
+                raise TranscribeError("liteLLM create_file tanpa file id — chunk terlalu besar untuk inline")
+        except TranscribeError:
+            raise
+        except Exception as e:
+            if len(data) > INLINE_FALLBACK_MAX_BYTES:
+                raise _wrap_error(e, "liteLLM create_file gagal") from e
+            file_part = None  # fallback inline base64 di bawah ambang 20MB
+        if file_part is None:
+            encoded = base64.b64encode(data).decode("ascii")
+            file_part = {"file_data": f"data:{mime};base64,{encoded}", "format": mime}
+
+        messages = [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": _tr.TRANSCRIPT_PROMPT},
+                {"type": "file", "file": file_part},
+            ],
+        }]
+        try:
+            resp = self._litellm.completion(
+                model=self.model, messages=messages, **self._extra_kwargs()
+            )
+        except Exception as e:
+            raise _wrap_error(e, "liteLLM completion gagal") from e
+        text = _lite_response_text(resp).strip()
+        if not text:
+            raise TranscribeError(
+                "respons liteLLM tanpa teks — job ditandai gagal, tidak ada file kosong ditulis"
+            )
+        return text
+
+
+def get_provider(cfg: dict | None = None, client=None, litellm_module=None):
+    """Pilih provider dari cfg (default litellm). ImportError bila litellm
+    dipilih tapi belum terpasang."""
     if cfg is None:
-        from . import config
         cfg = config.load()
-    return DirectGeminiProvider(model=cfg.get("model"), client=client, cfg=cfg)
+    provider_name = str(cfg.get("asr_provider", "litellm")).lower()
+    if provider_name == "litellm":
+        return LiteLLMProvider(cfg, litellm_module=litellm_module)
+    if provider_name == "direct":
+        return DirectGeminiProvider(model=cfg.get("model"), client=client, cfg=cfg)
+    raise TranscribeError(f"asr_provider tidak dikenal: {provider_name!r} (litellm|direct)")
