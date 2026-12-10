@@ -25,6 +25,15 @@ mengikuti [Semantic Versioning](https://semver.org/).
   `OMP/MKL/OPENBLAS_NUM_THREADS=1`
 - `tools/bench_codecs.py` — benchmark ukuran/durasi FLAC vs Opus, hasil JSON
   ditulis ke file (bukan stdout)
+- Provider liteLLM untuk transkripsi Gemini (`src/meeting/providers.py`):
+  config `asr_provider` (`litellm` default | `direct`) dan `litellm_model`
+  (`gemini/gemini-2.5-flash`, hanya prefix `gemini/`), dependency
+  `litellm>=1.80`. Files API liteLLM bersifat Beta (create saja, tanpa
+  poll/delete — expire 48 jam); chunk < 20 MB fallback ke inline base64 bila
+  `create_file` gagal, dan error rate-limit tetap terdeteksi sebagai 429 oleh
+  worker
+- Fallback env key `GOOGLE_GENAI_API_KEY` (setelah `GEMINI_API_KEY`) di
+  `config.api_key()`; gateway opsional lewat `LLM_BASE_URL`/`LLM_API_KEY`
 
 ### Diubah
 - Worker tidak lagi memakai lock global: jumlah worker dibatasi oleh CPU/RAM
@@ -55,6 +64,12 @@ mengikuti [Semantic Versioning](https://semver.org/).
 - Field baru di `meta.json`: `codec`, `container`, `bitrate`, `vbr`, `vfr`,
   `video_passthrough` (additive, backward compatible)
 - Dukungan input `.mkv`
+- Default backend transkripsi kini liteLLM (`asr_provider: litellm`); jalur
+  google-genai langsung tetap tersedia via `asr_provider: direct`. Bila paket
+  `litellm` belum terpasang, provider jatuh ke `direct` dengan catatan di
+  stderr — error API lain tidak fallback (tanpa double-billing)
+- Field baru di `meta.json`: `provider` (`litellm`|`direct`) dan
+  `litellm_model` (null pada mode direct) — additive, backward compatible
 
 ### Catatan
 - VFR hanya berlaku untuk jalur passthrough source mp4/mkv, bukan rekaman

@@ -5,12 +5,35 @@ Rekam meeting di Windows dan transkripsi otomatis via Gemini — semua hasil lok
 ## Setup
 
     pip install -e .
-    copy .env.example .env    # isi GEMINI_API_KEY (Google AI Studio)
+    copy .env.example .env    # isi GEMINI_API_KEY (atau GOOGLE_GENAI_API_KEY)
     winget install ffmpeg     # direkomendasikan — default AAC/m4a & format eksotis
 
 Default: WAV direkam lalu **langsung** di-encode sekali ke AAC-LC VBR di `.m4a`
 (tanpa perantara FLAC). Tanpa ffmpeg, finalizer otomatis jatuh ke FLAC dan
 rekaman tetap berhasil.
+
+## Provider ASR (liteLLM / direct)
+
+Transkripsi Gemini-only, bisa lewat dua jalur (`config.json`):
+
+| Key | Default | Arti |
+|---|---|---|
+| `asr_provider` | `litellm` | `litellm` (default) atau `direct` (google-genai langsung) |
+| `litellm_model` | `gemini/gemini-2.5-flash` | model liteLLM; hanya prefix `gemini/` yang diterima |
+| `model` | `gemini-2.5-flash` | model untuk mode `direct` |
+
+API key dibaca dari `.env`: `GEMINI_API_KEY` utama, `GOOGLE_GENAI_API_KEY`
+fallback (dipakai hanya bila yang utama kosong). Untuk gateway liteLLM
+opsional, environment variable `LLM_BASE_URL` diteruskan sebagai `api_base`
+dan `LLM_API_KEY` dipakai hanya bila kedua key di atas kosong.
+
+Fallback: bila provider `litellm` dipilih tetapi paket `litellm` belum
+terpasang, transkripsi jatuh ke `direct` dengan catatan di stderr. Error API
+lain tidak fallback (menghindari double-billing) — job gagal seperti biasa.
+Jalur liteLLM memakai Files API (create saja, tanpa poll/delete; file expire
+48 jam di sisi provider) dan, untuk chunk < 20 MB, fallback inline base64 bila
+`create_file` gagal. `meta.json` mencatat `provider` (`litellm`|`direct`) dan
+`litellm_model` (null pada mode direct).
 
 ## Format
 
