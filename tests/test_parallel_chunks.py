@@ -63,7 +63,7 @@ def chunks(meeting_home, tmp_path, monkeypatch):
 
 
 def test_chunks_transcribed_concurrently_with_bounded_workers(meeting_home, chunks):
-    config.update(max_parallel_chunks=2)
+    config.update(max_parallel_chunks=2, asr_provider="direct")
     client = OrderedClient()
     job = {
         "id": "parallel-test", "created_at": "2026-08-29T14:00:00",

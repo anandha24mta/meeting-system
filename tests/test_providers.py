@@ -1,0 +1,276 @@
+"""Provider dispatch + liteLLM palsu (tanpa paket liteLLM asli / jaringan)."""
+import base64
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from meeting import config, paths, providers, transcribe
+
+
+class FakeLiteLLM:
+    def __init__(self, text="Halo dari liteLLM.", supports=True, create_error=None,
+                 completion_error=None, file_id="files/fake-1"):
+        self.text = text
+        self.supports = supports
+        self.create_error = create_error
+        self.completion_error = completion_error
+        self.file_id = file_id
+        self.create_calls = []
+        self.completion_calls = []
+        self.supports_calls = []
+
+    def supports_audio_input(self, model):
+        self.supports_calls.append(model)
+        return self.supports
+
+    def create_file(self, **kw):
+        self.create_calls.append(kw)
+        if self.create_error:
+            raise self.create_error
+        return SimpleNamespace(id=self.file_id)
+
+    def completion(self, **kw):
+        self.completion_calls.append(kw)
+        if self.completion_error:
+            raise self.completion_error
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=self.text))])
+
+
+class FakeLiteLLMNoSupports(FakeLiteLLM):
+    supports_audio_input = None  # atribut absen secara efektif (bukan callable)
+
+
+class FakeDirectClient:
+    def __init__(self, text="Halo dari direct."):
+        outer = self
+        self.text = text
+        self.uploaded = []
+        self.deleted = []
+
+        class Files:
+            def upload(self, *, file, config=None):
+                outer.uploaded.append(str(file))
+                return SimpleNamespace(name="files/direct-1", state="ACTIVE")
+
+            def get(self, *, name):
+                return SimpleNamespace(name=name, state="ACTIVE")
+
+            def delete(self, *, name):
+                outer.deleted.append(name)
+
+        class Models:
+            def generate_content(self, *, model, contents):
+                outer.model = model
+                return SimpleNamespace(text=outer.text)
+
+        self.files = Files()
+        self.models = Models()
+
+
+@pytest.fixture
+def key_env(meeting_home):
+    paths.ensure_dirs()
+    paths.env_file().write_text("GEMINI_API_KEY=test-key\n", encoding="utf-8")
+    return meeting_home
+
+
+@pytest.fixture
+def audio_m4a(tmp_path):
+    p = tmp_path / "potongan.m4a"
+    p.write_bytes(b"fake-audio-bytes")
+    return p
+
+
+def make_job():
+    return {
+        "id": "2026-08-29_1400-standup",
+        "created_at": "2026-08-29T14:00:05",
+        "source": "mic",
+        "audio": "recordings/a.m4a",
+        "duration_sec": 60.0,
+        "device": "Headset (Jabra)",
+        "model": "gemini-2.5-flash",
+        "status": "pending",
+    }
+
+
+def _install_fake(monkeypatch, fake):
+    monkeypatch.setitem(sys.modules, "litellm", fake)
+
+
+def test_get_provider_defaults_to_litellm(meeting_home, monkeypatch, key_env):
+    _install_fake(monkeypatch, FakeLiteLLM())
+    provider = providers.get_provider(config.load())
+    assert isinstance(provider, providers.LiteLLMProvider)
+    assert provider.model == "gemini/gemini-2.5-flash"
+
+    direct = providers.get_provider({**config.load(), "asr_provider": "direct"})
+    assert isinstance(direct, providers.DirectGeminiProvider)
+
+
+def test_default_dispatch_uses_litellm_via_transcribe_audio(meeting_home, monkeypatch, key_env, audio_m4a):
+    paths.ensure_dirs()
+    fake = FakeLiteLLM(text="Pembicara 1: Halo semuanya.")
+    _install_fake(monkeypatch, fake)
+    meta = transcribe.transcribe_audio(audio_m4a, make_job())
+
+    assert meta["provider"] == "litellm"
+    assert meta["litellm_model"] == "gemini/gemini-2.5-flash"
+    assert len(fake.create_calls) == 1
+    create_kw = fake.create_calls[0]
+    assert create_kw["purpose"] == "assistants"
+    assert create_kw["custom_llm_provider"] == "gemini"
+    name, data = create_kw["file"]
+    assert name == "potongan.m4a" and data == b"fake-audio-bytes"
+    comp = fake.completion_calls[0]
+    assert comp["model"] == "gemini/gemini-2.5-flash"
+    file_part = comp["messages"][0]["content"][1]
+    assert file_part["type"] == "file"
+    assert file_part["file"] == {"file_id": "files/fake-1", "format": "audio/mp4"}
+    txt = (paths.output_dir() / make_job()["id"] / "transcript.txt").read_text(encoding="utf-8")
+    assert "Pembicara 1: Halo semuanya." in txt
+
+
+def test_direct_mode_still_works(meeting_home, monkeypatch, key_env, audio_m4a):
+    paths.ensure_dirs()
+    config.update(asr_provider="direct")
+    fake_litellm = FakeLiteLLM()
+    _install_fake(monkeypatch, fake_litellm)
+    client = FakeDirectClient()
+    meta = transcribe.transcribe_audio(audio_m4a, make_job(), client=client)
+
+    assert meta["provider"] == "direct"
+    assert meta["litellm_model"] is None
+    assert client.uploaded == [str(audio_m4a)]
+    assert client.deleted == ["files/direct-1"]
+    assert fake_litellm.create_calls == [] and fake_litellm.completion_calls == []
+
+
+def test_non_gemini_model_rejected(meeting_home, monkeypatch, key_env, audio_m4a):
+    fake = FakeLiteLLM()
+    _install_fake(monkeypatch, fake)
+    cfg = {**config.load(), "litellm_model": "openai/whisper-1"}
+    with pytest.raises(transcribe.TranscribeError, match="gemini/"):
+        providers.get_provider(cfg).transcribe_chunk(audio_m4a)
+
+    config.update(litellm_model="gpt-4o-audio")
+    paths.ensure_dirs()
+    with pytest.raises(transcribe.TranscribeError):
+        transcribe.transcribe_audio(audio_m4a, make_job())
+    assert fake.completion_calls == []
+
+
+def test_inline_fallback_under_threshold_when_create_file_fails(meeting_home, monkeypatch, key_env, audio_m4a):
+    fake = FakeLiteLLM(create_error=RuntimeError("create boom"))
+    provider = providers.LiteLLMProvider(config.load(), litellm_module=fake)
+    text = provider.transcribe_chunk(audio_m4a)
+
+    assert text == "Halo dari liteLLM."
+    assert len(fake.create_calls) == 1
+    file_dict = fake.completion_calls[0]["messages"][0]["content"][1]["file"]
+    expected = base64.b64encode(b"fake-audio-bytes").decode("ascii")
+    assert file_dict["file_data"] == f"data:audio/mp4;base64,{expected}"
+    assert file_dict["format"] == "audio/mp4"
+
+
+def test_large_chunk_create_file_failure_raises_without_inline(meeting_home, monkeypatch, key_env, audio_m4a):
+    monkeypatch.setattr(providers, "INLINE_FALLBACK_MAX_BYTES", 4)
+    fake = FakeLiteLLM(create_error=RuntimeError("create boom"))
+    provider = providers.LiteLLMProvider(config.load(), litellm_module=fake)
+    with pytest.raises(transcribe.TranscribeError, match="create_file"):
+        provider.transcribe_chunk(audio_m4a)
+    assert fake.completion_calls == []
+
+
+def test_import_error_falls_back_to_direct_with_stderr_note(meeting_home, monkeypatch, key_env, audio_m4a, capsys):
+    paths.ensure_dirs()
+    config.update(asr_provider="litellm")
+    monkeypatch.setitem(sys.modules, "litellm", None)  # import litellm -> ImportError
+    client = FakeDirectClient(text="Fallback direct.")
+    monkeypatch.setattr(transcribe, "_make_client", lambda: client)
+
+    meta = transcribe.transcribe_audio(audio_m4a, make_job())
+    assert meta["provider"] == "direct"
+    assert meta["litellm_model"] is None
+    assert "fallback" in capsys.readouterr().err.lower()
+    txt = (paths.output_dir() / make_job()["id"] / "transcript.txt").read_text(encoding="utf-8")
+    assert "Fallback direct." in txt
+
+
+def test_factory_raises_import_error_when_litellm_missing(meeting_home, monkeypatch):
+    monkeypatch.setitem(sys.modules, "litellm", None)
+    with pytest.raises(ImportError):
+        providers.get_provider({**config.load(), "asr_provider": "litellm"})
+
+
+def test_google_genai_api_key_fallback_and_gemini_priority(meeting_home):
+    paths.env_file().write_text("GOOGLE_GENAI_API_KEY='google-key'\n", encoding="utf-8")
+    assert config.api_key() == "google-key"
+    paths.env_file().write_text(
+        'GOOGLE_GENAI_API_KEY="google-key"\nGEMINI_API_KEY="gemini-key"\n', encoding="utf-8"
+    )
+    assert config.api_key() == "gemini-key"
+
+
+def test_litellm_rate_error_surfaces_429(meeting_home, monkeypatch, key_env, audio_m4a):
+    fake = FakeLiteLLM(completion_error=RuntimeError("429 quota exceeded"))
+    provider = providers.LiteLLMProvider(config.load(), litellm_module=fake)
+    with pytest.raises(transcribe.TranscribeError) as excinfo:
+        provider.transcribe_chunk(audio_m4a)
+    assert "429" in str(excinfo.value)
+    assert excinfo.value.code == 429
+
+
+def test_litellm_empty_text_raises(meeting_home, monkeypatch, key_env, audio_m4a):
+    fake = FakeLiteLLM(text="   ")
+    provider = providers.LiteLLMProvider(config.load(), litellm_module=fake)
+    with pytest.raises(transcribe.TranscribeError, match="tanpa teks"):
+        provider.transcribe_chunk(audio_m4a)
+
+
+def test_litellm_unsupported_audio_input_rejected_without_upload(meeting_home, monkeypatch, key_env, audio_m4a):
+    fake = FakeLiteLLM(supports=False)
+    provider = providers.LiteLLMProvider(config.load(), litellm_module=fake)
+    with pytest.raises(transcribe.TranscribeError, match="input audio"):
+        provider.transcribe_chunk(audio_m4a)
+    assert fake.create_calls == []
+
+
+def test_litellm_without_supports_attr_still_works(meeting_home, monkeypatch, key_env, audio_m4a):
+    fake = FakeLiteLLMNoSupports()
+    provider = providers.LiteLLMProvider(config.load(), litellm_module=fake)
+    assert provider.transcribe_chunk(audio_m4a) == "Halo dari liteLLM."
+
+
+def test_llm_api_key_env_fallback_when_no_env_key(meeting_home, monkeypatch, audio_m4a):
+    monkeypatch.delenv("LLM_BASE_URL", raising=False)
+    monkeypatch.setenv("LLM_API_KEY", "gateway-key")
+    fake = FakeLiteLLM()
+    provider = providers.LiteLLMProvider(config.load(), litellm_module=fake)
+    assert provider.api_key == "gateway-key"
+    assert provider.transcribe_chunk(audio_m4a) == "Halo dari liteLLM."
+    assert fake.completion_calls[0]["api_key"] == "gateway-key"
+    assert "api_base" not in fake.completion_calls[0]
+
+
+def test_llm_base_url_passed_as_api_base(meeting_home, monkeypatch, key_env, audio_m4a):
+    monkeypatch.setenv("LLM_BASE_URL", "http://localhost:4000")
+    fake = FakeLiteLLM()
+    provider = providers.LiteLLMProvider(config.load(), litellm_module=fake)
+    provider.transcribe_chunk(audio_m4a)
+    assert fake.create_calls[0]["api_base"] == "http://localhost:4000"
+    assert fake.completion_calls[0]["api_base"] == "http://localhost:4000"
+
+
+def test_silent_audio_rejected_before_litellm_upload(meeting_home, monkeypatch, key_env, tmp_path):
+    import numpy as np
+    import soundfile as sf
+
+    silent = tmp_path / "silent.flac"
+    sf.write(str(silent), np.zeros(16000, dtype="float32"), 16000, format="FLAC")
+    fake = FakeLiteLLM()
+    provider = providers.LiteLLMProvider(config.load(), litellm_module=fake)
+    with pytest.raises(transcribe.TranscribeError, match="hening"):
+        provider.transcribe_chunk(silent)
+    assert fake.create_calls == [] and fake.completion_calls == []

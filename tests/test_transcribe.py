@@ -6,6 +6,13 @@ import pytest
 from meeting import transcribe
 
 
+@pytest.fixture(autouse=True)
+def _direct_asr(meeting_home):
+    """Test di file ini memalsukan klien google-genai → provider direct eksplisit."""
+    from meeting import config
+    config.update(asr_provider="direct")
+
+
 class FakeFile:
     def __init__(self, name="files/fake-1"):
         self.name = name
