@@ -9,13 +9,10 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import codecs, config, hwaccel, indexmd, paths
+from . import codecs, config, hwaccel, indexmd, media, paths
 
-_AUDIO_MIME = {
-    ".mp4": "audio/mp4", ".m4a": "audio/mp4", ".webm": "audio/webm",
-    ".mp3": "audio/mpeg", ".ogg": "audio/ogg", ".flac": "audio/flac",
-    ".wav": "audio/wav", ".opus": "audio/ogg",
-}
+_AUDIO_MIME = dict(media.AUDIO_MIME)
+_AUDIO_MIME.setdefault(".opus", "audio/ogg")
 
 TRANSCRIPT_PROMPT = (
     "Transkripsikan audio meeting berikut secara lengkap dan verbatim dalam bahasa "
@@ -96,7 +93,7 @@ def _audio_mime_override(audio_path: Path) -> str | None:
     except Exception:
         return None
     has_video = bool(out.stdout.strip())
-    return None if has_video else _AUDIO_MIME[ext]
+    return media.container_mime(audio_path, has_video)
 
 
 def _response_text(resp) -> str:
@@ -388,6 +385,12 @@ def transcribe_audio(audio_path: Path, job: dict, client=None) -> dict:
         "status": "done",
         "transcribed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "audio": job.get("audio"),
+        "codec": job.get("codec") or media.guess_codec(audio_path),
+        "container": job.get("container") or audio_path.suffix.lower().lstrip("."),
+        "bitrate": job.get("bitrate"),
+        "vbr": job.get("vbr", False),
+        "vfr": job.get("vfr", False),
+        "video_passthrough": job.get("video_passthrough", False),
     }
     header = (
         f"# Transkrip — {job['id']}\n\n"

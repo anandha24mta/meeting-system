@@ -211,6 +211,30 @@ def test_transcribe_no_override_when_ffprobe_missing(meeting_home, tmp_path, mon
     assert client.files.upload_configs[0] is None
 
 
+def test_audio_mime_mapping_covers_m4a_and_mkv():
+    assert transcribe._AUDIO_MIME[".m4a"] == "audio/mp4"
+    assert transcribe._AUDIO_MIME[".mkv"] == "audio/x-matroska"
+    assert transcribe._AUDIO_MIME[".mp4"] == "audio/mp4"
+
+
+def test_transcribe_override_for_mkv_audio_and_video(meeting_home, tmp_path, monkeypatch):
+    from meeting import paths
+    paths.ensure_dirs()
+    audio = tmp_path / "clip.mkv"
+    audio.write_bytes(b"fake")
+    monkeypatch.setattr(transcribe.shutil, "which", lambda name: "/usr/bin/ffprobe")
+
+    monkeypatch.setattr(transcribe.subprocess, "run", _fake_ffprobe_run(""))
+    client = FakeClient()
+    transcribe.transcribe_audio(audio, make_job(), client=client)
+    assert client.files.upload_configs[0] == {"mime_type": "audio/x-matroska"}
+
+    monkeypatch.setattr(transcribe.subprocess, "run", _fake_ffprobe_run("video\n"))
+    client = FakeClient()
+    transcribe.transcribe_audio(audio, make_job(), client=client)
+    assert client.files.upload_configs[0] == {"mime_type": "video/x-matroska"}
+
+
 # --- chunking: audio panjang dipecah jadi beberapa bagian ---------------------
 
 def test_chunk_offsets_splits_evenly():
@@ -303,6 +327,8 @@ def test_split_ffmpeg_argv_is_cpu_only(meeting_home, tmp_path, monkeypatch):
 
 
 def test_split_ffmpeg_stream_copies_lossy_source(meeting_home, tmp_path, monkeypatch):
+    from pathlib import Path
+
     from meeting import paths
 
     paths.ensure_dirs()
@@ -317,6 +343,27 @@ def test_split_ffmpeg_stream_copies_lossy_source(meeting_home, tmp_path, monkeyp
     monkeypatch.setattr(transcribe.subprocess, "run", fake_run)
     chunks = transcribe._split_ffmpeg(tmp_path / "record.opus", [(0.0, 900.0)], "streamjob")
     assert chunks[0].suffix == ".ogg"
+    assert "copy" in seen[0]
+    assert "-ar" not in seen[0]
+
+
+def test_split_ffmpeg_stream_copies_m4a_source(meeting_home, tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from meeting import paths
+
+    paths.ensure_dirs()
+    monkeypatch.setattr(transcribe.shutil, "which", lambda name: "/usr/bin/ffmpeg")
+    seen = []
+
+    def fake_run(argv, **kw):
+        seen.append(argv)
+        Path(argv[-1]).write_bytes(b"x")
+        return type("R", (), {"returncode": 0})()
+
+    monkeypatch.setattr(transcribe.subprocess, "run", fake_run)
+    chunks = transcribe._split_ffmpeg(tmp_path / "voice.m4a", [(0.0, 900.0)], "copyjob")
+    assert chunks[0].suffix == ".m4a"
     assert "copy" in seen[0]
     assert "-ar" not in seen[0]
 
@@ -406,6 +453,45 @@ def test_streaming_analysis_never_reads_whole_file(meeting_home, audio, monkeypa
     assert transcribe._is_silent(audio) is False
     chunks = transcribe._split_soundfile(audio, [(0.0, 0.25), (0.25, 0.25)], "stream")
     assert [sf.info(c).frames for c in chunks] == [4000, 4000]
+
+
+def test_meta_has_additive_fields_with_backward_compatible_defaults(meeting_home, audio):
+    from meeting import paths
+    paths.ensure_dirs()
+    meta = transcribe.transcribe_audio(audio, make_job(), client=FakeClient())
+    meta_json = json.loads(
+        (paths.output_dir() / meta["id"] / "meta.json").read_text(encoding="utf-8")
+    )
+    for key in ("codec", "container", "bitrate", "vbr", "vfr", "video_passthrough"):
+        assert key in meta_json
+    assert meta["codec"] == "flac"
+    assert meta["container"] == "flac"
+    assert meta["bitrate"] is None
+    assert meta["vbr"] is False
+    assert meta["vfr"] is False
+    assert meta["video_passthrough"] is False
+
+
+def test_meta_reflects_aac_video_passthrough_job_fields(meeting_home, tmp_path, monkeypatch):
+    from meeting import paths
+    paths.ensure_dirs()
+    audio = tmp_path / "zoom.mp4"
+    audio.write_bytes(b"fake")
+    monkeypatch.setattr(transcribe.shutil, "which", lambda name: None)
+    job = make_job(source="file")
+    job.update({
+        "codec": "aac", "container": "mp4", "bitrate": 64000,
+        "vbr": True, "vfr": True, "video_passthrough": True,
+    })
+
+    meta = transcribe.transcribe_audio(audio, job, client=FakeClient())
+
+    assert meta["codec"] == "aac"
+    assert meta["container"] == "mp4"
+    assert meta["bitrate"] == 64000
+    assert meta["vbr"] is True
+    assert meta["vfr"] is True
+    assert meta["video_passthrough"] is True
 
 
 def test_transcribe_chunk_local_cleanup_even_on_failure(meeting_home, audio, monkeypatch):

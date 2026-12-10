@@ -40,6 +40,25 @@ mengikuti [Semantic Versioning](https://semver.org/).
   FLAC lossless tetap tersedia via `codec: "flac", quality: "archive"`
 - Output `.opus` dikirim ke Gemini dengan mime `audio/ogg`; Gemini tetap
   satu-satunya backend transkripsi (tanpa model lokal / GPU inference)
+- Default model diganti `gemini-2.5-flash` — `gemini-flash-latest` sudah tidak
+  dikenal API (`404 NOT_FOUND`), diverifikasi E2E dengan kunci nyata
+- Opsi `audio_codec: aac|flac` + `container: auto|m4a|mp4|mkv` di `config.json`.
+  Default `aac`/`auto` — rekaman audio-only langsung jadi `.m4a`
+- Encoder AAC-LC via ffmpeg (`-q:a` native, `-vbr` bila `libfdk_aac` ada),
+  target ~64 kbps mono / ~128 kbps stereo. WAV sumber di-encode **sekali**
+  (tanpa FLAC perantara), diverifikasi decode penuh sebelum WAV dihapus
+- Passthrough video untuk input mp4/mkv saat AAC di-opt-in: `-c:v copy`
+  (video byte-identical, VFR tetap utuh), tanpa re-encode dan tanpa video capture
+- Preflight ffmpeg di CLI dengan pesan `winget install ffmpeg`; fallback ke FLAC
+  bila ffmpeg tidak ada
+- Pemulihan sesi yatim juga menghasilkan `.m4a` langsung dari WAV (bukan FLAC)
+- Field baru di `meta.json`: `codec`, `container`, `bitrate`, `vbr`, `vfr`,
+  `video_passthrough` (additive, backward compatible)
+- Dukungan input `.mkv`
+
+### Catatan
+- VFR hanya berlaku untuk jalur passthrough source mp4/mkv, bukan rekaman
+  audio-only (tidak ada video stream yang dihasilkan tool ini)
 
 ## [0.2.0] - 2026-09-02
 
