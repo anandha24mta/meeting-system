@@ -14,6 +14,9 @@ class FinalizeError(RuntimeError):
     pass
 
 
+BLOCK_FRAMES = 8192
+
+
 def _note(msg: str) -> None:
     """Pemberitahuan fallback — stderr, bukan log API key."""
     import sys
@@ -70,19 +73,44 @@ def _finalize_flac(wav_paths: list[Path], out_stem: str, cfg: dict) -> Path:
     out_path = paths.recordings_dir() / f"{out_stem}.flac"
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    channels = [_read_16k_mono(w) for w in wav_paths]
-    if len(channels) == 1:
-        merged = channels[0]
-    else:
-        n = max(len(c) for c in channels)
-        merged = np.zeros((n, len(channels)), dtype=np.float32)
-        for i, c in enumerate(channels):
-            merged[: len(c), i] = c
-
-    sf.write(out_path, merged, 16000, format="FLAC")
+    readers: list[sf.SoundFile] = []
+    writer: sf.SoundFile | None = None
+    try:
+        for wav in wav_paths:
+            reader = sf.SoundFile(str(wav), mode="r")
+            if reader.samplerate != 16000:
+                raise FinalizeError(
+                    f"{wav.name}: samplerate {reader.samplerate}, harap 16000 (recorder selalu menulis 16k)"
+                )
+            readers.append(reader)
+        writer = sf.SoundFile(
+            str(out_path), mode="w", samplerate=16000,
+            channels=len(readers), subtype="PCM_16", format="FLAC",
+        )
+        while True:
+            blocks = [reader.read(BLOCK_FRAMES, dtype="float32") for reader in readers]
+            if not any(len(block) for block in blocks):
+                break
+            n = max(len(block) for block in blocks)
+            merged = np.zeros((n, len(readers)), dtype=np.float32)
+            for i, block in enumerate(blocks):
+                if block.ndim > 1:
+                    block = block.mean(axis=1)
+                merged[: len(block), i] = block
+            writer.write(merged)
+    except Exception:
+        if writer is not None:
+            writer.close()
+        out_path.unlink(missing_ok=True)
+        raise
+    finally:
+        for reader in readers:
+            reader.close()
+        if writer is not None:
+            writer.close()
 
     info = sf.info(out_path)
-    if info.frames == 0 or info.samplerate != 16000:
+    if info.frames == 0 or info.samplerate != 16000 or info.channels != len(wav_paths):
         out_path.unlink(missing_ok=True)
         raise FinalizeError(f"FLAC gagal verify: {out_path.name}")
 

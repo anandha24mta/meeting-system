@@ -99,6 +99,19 @@ def test_finalize_rejects_empty_list(meeting_home):
         finalizer.finalize([], "x")
 
 
+def test_finalize_streams_instead_of_reading_whole_file(meeting_home, wav_mono, monkeypatch):
+    from meeting import paths
+
+    paths.ensure_dirs()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("sf.read would load the whole meeting into RAM")
+
+    monkeypatch.setattr(sf, "read", forbidden)
+    out = finalizer.finalize([wav_mono], "streamed")
+    assert sf.info(out).frames == 16000
+
+
 def _opus_cfg(meeting_home, **overrides):
     from meeting import config
     cfg = config.load()
@@ -182,7 +195,7 @@ def test_fallback_failure_never_deletes_wav(meeting_home, wav_mono, monkeypatch)
     def boom(*_a, **_kw):
         raise OSError("disk penuh")
 
-    monkeypatch.setattr(finalizer.sf, "write", boom)
+    monkeypatch.setattr(finalizer, "_finalize_flac", boom)
     with pytest.raises(OSError, match="disk penuh"):
         finalizer.finalize([wav_mono], "opus-nofallback", _opus_cfg(meeting_home))
     assert wav_mono.exists()
