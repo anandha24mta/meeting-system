@@ -4,6 +4,19 @@ Semua perubahan penting pada proyek ini didokumentasikan di sini. Format
 mengikuti [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), versi
 mengikuti [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-10
+
+### Ditambahkan
+- Tagging spend-log LiteLLM: setiap `completion` membawa
+  `service:<service_name>` + `env:<llm_env_tag>` (env `LLM_SERVICE_NAME`/
+  `LLM_ENV_TAG`, default `meeting-transcriber`/`local`) agar tertelusur seperti gateway cm-ocr
+- Provider lokal WhisperX offline (`asr_provider: whisperx`, extra `.[local]`):
+  model multilingual `large-v3-turbo` (Indonesia + English), default bahasa `id`,
+  device `auto` → CUDA float16 bila ada, selain itu CPU int8 (Ryzen iGPU aman tanpa ROCm)
+- `config.example.json` siap salin; `.env.example` diperluas (fallback key, tag, gateway)
+- Panduan lengkap persiapan → install → config → pakai → E2E di
+  `docs/LOCAL_SETUP_AND_E2E.md`
+
 ## [0.3.0] - 2026-11-25
 
 ### Ditambahkan
