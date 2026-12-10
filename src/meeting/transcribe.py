@@ -6,10 +6,12 @@ import math
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 import subprocess
+import sys
 import time
 from pathlib import Path
 
 from . import codecs, config, hwaccel, indexmd, media, paths
+from .providers import DirectGeminiProvider, TranscribeError, get_provider  # re-export utk worker/test
 
 _AUDIO_MIME = dict(media.AUDIO_MIME)
 _AUDIO_MIME.setdefault(".opus", "audio/ogg")
@@ -41,10 +43,6 @@ _SOUNDFILE_EXTS = {".flac", ".wav"}
 # di bawah ucapan nyata (biasanya > -40 dBFS) jadi tak berisiko salah tolak audio
 # pelan yang masih ada isinya.
 SILENCE_RMS_THRESHOLD = 0.001
-
-
-class TranscribeError(RuntimeError):
-    pass
 
 
 def _make_client():
@@ -304,42 +302,33 @@ def _is_silent(audio_path: Path) -> bool:
 
 
 def _transcribe_chunk(client, model: str, chunk_path: Path) -> str:
-    if _is_silent(chunk_path):
-        raise TranscribeError(
-            "audio nyaris hening total — tidak ada suara terdeteksi, transkripsi "
-            "dibatalkan (kemungkinan mic/sumber tidak menangkap apa pun)"
-        )
-    mime_type = _audio_mime_override(chunk_path)
-    upload_kwargs = {"file": str(chunk_path)}
-    if mime_type:
-        upload_kwargs["config"] = {"mime_type": mime_type}
-    uploaded = client.files.upload(**upload_kwargs)
-    try:
-        _wait_active(client, uploaded)
-        try:
-            resp = client.models.generate_content(
-                model=model, contents=[TRANSCRIPT_PROMPT, uploaded]
-            )
-        except TranscribeError:
-            raise
-        except Exception as e:
-            raise TranscribeError(f"Gemini generate_content gagal: {e}") from e
-        text = _response_text(resp).strip()
-        if not text:
-            raise TranscribeError(
-                "respons Gemini tanpa teks — job ditandai gagal, tidak ada file kosong ditulis"
-            )
-        return text
-    finally:
-        try:
-            client.files.delete(name=uploaded.name)
-        except Exception:
-            pass  # best-effort; file Gemini expire otomatis 48 jam
+    return DirectGeminiProvider(model=model, client=client).transcribe_chunk(chunk_path)
 
 
 def transcribe_audio(audio_path: Path, job: dict, client=None) -> dict:
-    if client is None:
-        client = _make_client()
+    cfg = config.load()
+    provider_name = str(cfg.get("asr_provider", "litellm")).lower()
+    provider_label = provider_name
+    if client is not None:
+        # client tersuntik = klien google-genai (test/jalur lama) → direct.
+        provider = DirectGeminiProvider(model=job["model"], client=client)
+        provider_label = "direct"
+    elif provider_name == "litellm":
+        try:
+            provider = get_provider(cfg)
+        except ImportError:
+            # Satu-satunya fallback senyap: paket absen. Error API lain
+            # dipropagasi sebagai TranscribeError (tanpa double-billing).
+            print(
+                "liteLLM tidak terpasang; fallback ke provider direct (google-genai).",
+                file=sys.stderr,
+            )
+            provider = DirectGeminiProvider(model=job["model"], client=_make_client())
+            provider_label = "direct"
+    elif provider_name == "direct":
+        provider = DirectGeminiProvider(model=job["model"], client=_make_client())
+    else:
+        raise TranscribeError(f"asr_provider tidak dikenal: {provider_name!r} (litellm|direct)")
 
     from . import indexmd as _idx  # durasi utk header
     dur = job.get("duration_sec")
@@ -348,11 +337,11 @@ def transcribe_audio(audio_path: Path, job: dict, client=None) -> dict:
     chunks = _prepare_chunks(audio_path, job["id"])
     is_split = len(chunks) > 1
     parts: list[str] = []
-    workers = max(1, min(len(chunks), int(config.load().get("max_parallel_chunks", 2))))
+    workers = max(1, min(len(chunks), int(cfg.get("max_parallel_chunks", 2))))
     try:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [
-                pool.submit(_transcribe_chunk, client, job["model"], chunk_path)
+                pool.submit(provider.transcribe_chunk, chunk_path)
                 for chunk_path, _offset in chunks
             ]
             try:
@@ -382,6 +371,8 @@ def transcribe_audio(audio_path: Path, job: dict, client=None) -> dict:
         "device": job.get("device"),
         "source": job.get("source"),
         "model": job["model"],
+        "provider": provider_label,
+        "litellm_model": cfg.get("litellm_model") if provider_label == "litellm" else None,
         "status": "done",
         "transcribed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "audio": job.get("audio"),

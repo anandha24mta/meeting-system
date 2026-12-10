@@ -9,9 +9,12 @@ from . import paths
 
 CODEC_CHOICES = ("flac", "opus")
 QUALITY_CHOICES = ("archive", "best", "balanced", "compact")
+ASR_PROVIDER_CHOICES = ("litellm", "direct")
 
 DEFAULTS: dict = {
     "model": "gemini-2.5-flash",
+    "asr_provider": "litellm",       # litellm|direct — direct = google-genai langsung
+    "litellm_model": "gemini/gemini-2.5-flash",
     "default_source": "mic",
     "mic_device": None,
     "max_workers": 4,
@@ -78,17 +81,21 @@ def update(**kv) -> dict:
 
 
 def api_key() -> str | None:
-    """Baca GEMINI_API_KEY dari .env. Format KEY=VALUE per baris; abaikan yang lain.
-    Kutip yang mengelilingi nilai ("abc"/'abc') dibuang — konvensi .env umum;
-    tanpa ini key terkutip lolos ke Gemini dan errornya membingungkan."""
+    """Baca API key dari .env: GEMINI_API_KEY utama, GOOGLE_GENAI_API_KEY fallback
+    (nama env per-provider ala codebase referensi). Format KEY=VALUE per baris;
+    abaikan yang lain. Kutip yang mengelilingi nilai ("abc"/'abc') dibuang —
+    konvensi .env umum; tanpa ini key terkutip lolos ke provider dan errornya
+    membingungkan. Key tidak pernah di-log/dicetak."""
     path = paths.env_file()
     if not path.exists():
         return None
+    found: dict[str, str] = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
-        if line.startswith("GEMINI_API_KEY="):
-            val = line.split("=", 1)[1].strip()
-            if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
-                val = val[1:-1]
-            return val or None
-    return None
+        for env_name in ("GEMINI_API_KEY", "GOOGLE_GENAI_API_KEY"):
+            if line.startswith(env_name + "=") and env_name not in found:
+                val = line.split("=", 1)[1].strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+                    val = val[1:-1]
+                found[env_name] = val
+    return found.get("GEMINI_API_KEY") or found.get("GOOGLE_GENAI_API_KEY") or None

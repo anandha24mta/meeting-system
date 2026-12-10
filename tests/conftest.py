@@ -12,6 +12,14 @@ def meeting_home(tmp_path, monkeypatch):
     return home
 
 
+@pytest.fixture(autouse=True)
+def fast_poll(monkeypatch):
+    """Fake Gemini clients go PROCESSING -> ACTIVE without real 2s sleeps."""
+    from meeting import transcribe
+
+    monkeypatch.setattr(transcribe, "POLL_INTERVAL_SEC", 0)
+
+
 @pytest.fixture
 def config(meeting_home):
     """config.json valid + API key dummy."""

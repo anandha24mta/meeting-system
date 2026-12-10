@@ -152,7 +152,9 @@ data/output/2026-11-26_1040-2026-11-26_10-12-45/transcript.md
 
 | Key | Default | Meaning |
 |---|---|---|
-| `model` | `gemini-2.5-flash` | Gemini model; only ASR backend |
+| `model` | `gemini-2.5-flash` | Gemini model for `direct` mode |
+| `asr_provider` | `litellm` | `litellm` (default) \| `direct` (google-genai) |
+| `litellm_model` | `gemini/gemini-2.5-flash` | liteLLM model; only `gemini/` prefix allowed |
 | `audio_codec` | `aac` | direct WAV→AAC/m4a; `flac` keeps lossless |
 | `container` | `auto` | `auto\|m4a\|mp4\|mkv` |
 | `codec` | `opus` | CPU-only lossy fallback (archive = FLAC) |
@@ -164,6 +166,28 @@ data/output/2026-11-26_1040-2026-11-26_10-12-45/transcript.md
 | `flush_interval_sec` | `5` | WAV flush interval while recording |
 | `gpu_mode` | `auto` | lazy capability probe only |
 | `analysis_device` | `cpu` | `gpu` enables optional CuPy RMS, CPU fallback |
+
+### liteLLM provider
+
+Default transcription now goes through liteLLM (`asr_provider: litellm`,
+`litellm_model: gemini/gemini-2.5-flash`); the direct google-genai path remains
+available with `asr_provider: direct` (using `model`). Only `gemini/`-prefixed
+liteLLM models are accepted — anything else fails with a clear error before any
+upload. The liteLLM Files API is Beta (create only): no poll/retrieve/delete,
+files expire server-side after 48h. For chunks under 20 MB, a failed
+`create_file` falls back to inline base64; rate-limit errors surface as 429 so
+the worker's backoff still applies.
+
+API keys (never logged): `GEMINI_API_KEY` in `.env` is primary and
+`GOOGLE_GENAI_API_KEY` is the fallback. Optional gateway settings come from the
+environment: `LLM_BASE_URL` is passed as `api_base`, and `LLM_API_KEY` is used
+only when both `.env` keys are empty.
+
+Fallback rule: if `asr_provider` is `litellm` but the `litellm` package is not
+installed, transcription falls back to `direct` with a note on stderr. Other
+API errors do **not** fall back (no silent double-billing) — the job fails and
+can be retried. `meta.json` records `provider` (`litellm`\|`direct`) and
+`litellm_model` (null in direct mode).
 
 ## 7. What changed vs upstream
 
@@ -179,6 +203,8 @@ data/output/2026-11-26_1040-2026-11-26_10-12-45/transcript.md
 | Symptom | Fix |
 |---|---|
 | `API key not valid` | replace placeholder in `MEETING_HOME/.env` |
+| `liteLLM tidak terpasang; fallback...` on stderr | `litellm` package missing — direct google-genai used; install the project deps to use the default provider |
+| `model liteLLM harus berawalan 'gemini/'` | set `litellm_model` to a `gemini/...` model (only Gemini is allowed) |
 | `models/gemini-flash-latest is not found` | set `model: gemini-2.5-flash` |
 | `ffmpeg not found` | `winget install ffmpeg` (or apt in WSL) |
 | `pending: 1` forever | check `data/worker.log` and `meeting status` error line |
