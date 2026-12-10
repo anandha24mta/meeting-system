@@ -284,6 +284,24 @@ def test_gateway_large_chunk_falls_back_to_direct(meeting_home, monkeypatch, key
     assert "fallback" in capsys.readouterr().err.lower()
 
 
+def test_gateway_large_chunk_splits_inline_pieces(meeting_home, monkeypatch, key_env, audio_m4a, tmp_path):
+    monkeypatch.setenv("LLM_BASE_URL", "http://localhost:4000")
+    monkeypatch.setattr(providers, "GATEWAY_INLINE_MAX_BYTES", 14)
+    pieces = []
+    for i, content in enumerate((b"piece-one", b"piece-two")):
+        p = tmp_path / f"gw{i}.m4a"
+        p.write_bytes(content)
+        pieces.append(p)
+    fake = FakeLiteLLM(text="Halo gateway.")
+    provider = providers.LiteLLMProvider(config.load(), litellm_module=fake)
+    monkeypatch.setattr(provider, "_split_inline_pieces", lambda path: pieces)
+    text = provider.transcribe_chunk(audio_m4a)
+    assert text == "Halo gateway.\nHalo gateway."
+    assert len(fake.completion_calls) == 2
+    assert fake.create_calls == []
+    assert all(not p.exists() for p in pieces)  # keping sementara dibersihkan
+
+
 def test_litellm_failure_falls_back_to_direct(meeting_home, monkeypatch, key_env, audio_m4a, capsys):
     monkeypatch.delenv("LLM_BASE_URL", raising=False)
     fake = FakeLiteLLM(
