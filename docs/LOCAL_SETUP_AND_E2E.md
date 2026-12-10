@@ -313,6 +313,23 @@ Contoh nyata yang sudah diverifikasi: video 18m42s dan 47m44s
 (`2026-11-26 10-12-45.mp4`, `2026-11-26 13-05-14.mp4`) ditranskrip penuh
 (47m otomatis jadi 4 chunk) dengan hasil di `data/output/`.
 
+### Native Windows tanpa WSL (`.cmd` di repo)
+
+Bila ingin jalan murni di Windows (tanpa `wsl.exe`), pakai launcher di
+`tools/windows/` — mereka membuat `.venv-win` sendiri dan tidak menyentuh venv WSL:
+
+```powershell
+tools\windows\setup.cmd      # sekali saja: venv + pip install -e . + pytest
+tools\windows\meeting.cmd status
+tools\windows\test.cmd       # pytest -q
+tools\windows\e2e.cmd        # E2E Gemini nyata (butuh .env di MEETING_HOME)
+```
+
+Di mesin ini tersedia pintasan di `D:\MTA\Project_n_Product\`:
+`setup-win.cmd`, `meeting-win.cmd`, `test-win.cmd`, `e2e-win.cmd`
+(semua memanggil script repo yang sama). `MEETING_HOME` default launcher
+adalah `D:\MTA\Project_n_Product\meeting-e2e-data` — kunci tinggal di sana.
+
 ## 11. Troubleshooting
 
 | Gejala | Penyebab & perbaikan |
