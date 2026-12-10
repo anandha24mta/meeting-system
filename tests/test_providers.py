@@ -199,6 +199,8 @@ def test_import_error_falls_back_to_direct_with_stderr_note(meeting_home, monkey
 
 
 def test_factory_raises_import_error_when_litellm_missing(meeting_home, monkeypatch):
+    paths.env_file().parent.mkdir(parents=True, exist_ok=True)
+    paths.env_file().write_text("GEMINI_API_KEY=test-key\n", encoding="utf-8")
     monkeypatch.setitem(sys.modules, "litellm", None)
     with pytest.raises(ImportError):
         providers.get_provider({**config.load(), "asr_provider": "litellm"})
