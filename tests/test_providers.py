@@ -177,9 +177,11 @@ def test_inline_fallback_under_threshold_when_create_file_fails(meeting_home, mo
 def test_large_chunk_create_file_failure_raises_without_inline(meeting_home, monkeypatch, key_env, audio_m4a):
     monkeypatch.setattr(providers, "INLINE_FALLBACK_MAX_BYTES", 4)
     fake = FakeLiteLLM(create_error=RuntimeError("create boom"))
+    client = FakeDirectClient(text="Chunk besar via direct.")
+    monkeypatch.setattr(transcribe, "_make_client", lambda: client)
     provider = providers.LiteLLMProvider(config.load(), litellm_module=fake)
-    with pytest.raises(transcribe.TranscribeError, match="create_file"):
-        provider.transcribe_chunk(audio_m4a)
+    # Terlalu besar untuk inline: fallback direct (bukan gagal total).
+    assert provider.transcribe_chunk(audio_m4a) == "Chunk besar via direct."
     assert fake.completion_calls == []
 
 
@@ -261,8 +263,38 @@ def test_llm_base_url_passed_as_api_base(meeting_home, monkeypatch, key_env, aud
     fake = FakeLiteLLM()
     provider = providers.LiteLLMProvider(config.load(), litellm_module=fake)
     provider.transcribe_chunk(audio_m4a)
-    assert fake.create_calls[0]["api_base"] == "http://localhost:4000"
-    assert fake.completion_calls[0]["api_base"] == "http://localhost:4000"
+    # Gateway OpenAI-compatible: tanpa create_file (404 terverifikasi),
+    # inline + api_base dinormalisasi ke /v1, model openai/<bare>.
+    assert fake.create_calls == []
+    assert fake.completion_calls[0]["api_base"] == "http://localhost:4000/v1"
+    assert fake.completion_calls[0]["model"] == "openai/gemini-2.5-flash"
+    file_dict = fake.completion_calls[0]["messages"][0]["content"][1]["file"]
+    assert file_dict["file_data"].startswith("data:audio/mp4;base64,")
+
+
+def test_gateway_large_chunk_falls_back_to_direct(meeting_home, monkeypatch, key_env, audio_m4a, capsys):
+    monkeypatch.setenv("LLM_BASE_URL", "http://localhost:4000")
+    monkeypatch.setattr(providers, "GATEWAY_INLINE_MAX_BYTES", 4)
+    fake = FakeLiteLLM()
+    client = FakeDirectClient(text="Direct fallback besar.")
+    monkeypatch.setattr(transcribe, "_make_client", lambda: client)
+    provider = providers.LiteLLMProvider(config.load(), litellm_module=fake)
+    assert provider.transcribe_chunk(audio_m4a) == "Direct fallback besar."
+    assert fake.completion_calls == []
+    assert "fallback" in capsys.readouterr().err.lower()
+
+
+def test_litellm_failure_falls_back_to_direct(meeting_home, monkeypatch, key_env, audio_m4a, capsys):
+    monkeypatch.delenv("LLM_BASE_URL", raising=False)
+    fake = FakeLiteLLM(
+        create_error=RuntimeError("404 page not found"),
+        completion_error=RuntimeError("404 page not found"),
+    )
+    client = FakeDirectClient(text="Direct fallback.")
+    monkeypatch.setattr(transcribe, "_make_client", lambda: client)
+    provider = providers.LiteLLMProvider(config.load(), litellm_module=fake)
+    assert provider.transcribe_chunk(audio_m4a) == "Direct fallback."
+    assert "fallback" in capsys.readouterr().err.lower()
 
 
 def test_silent_audio_rejected_before_litellm_upload(meeting_home, monkeypatch, key_env, tmp_path):
