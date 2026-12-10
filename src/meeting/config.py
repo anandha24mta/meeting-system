@@ -7,8 +7,11 @@ import tempfile
 
 from . import paths
 
+CODEC_CHOICES = ("flac", "opus")
+QUALITY_CHOICES = ("archive", "best", "balanced", "compact")
+
 DEFAULTS: dict = {
-    "model": "gemini-2.5-flash",
+    "model": "gemini-flash-latest",
     "default_source": "mic",
     "mic_device": None,
     "max_workers": 4,
@@ -18,6 +21,10 @@ DEFAULTS: dict = {
     "flush_interval_sec": 5.0,
     "gpu_mode": "auto",
     "analysis_device": "cpu",
+    "codec": "opus",          # lossy VBR default; archive = FLAC lossless
+    "quality": "balanced",    # best|balanced|compact|archive
+    "sample_rate": 16000,
+    "channels": "auto",       # auto = 1 kanal utk mic/sys, 2 utk --both
 }
 
 

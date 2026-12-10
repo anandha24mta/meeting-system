@@ -15,9 +15,18 @@ mengikuti [Semantic Versioning](https://semver.org/).
   `flush_interval_sec`, `gpu_mode`
 - Heartbeat kepemilikan per job (`.owner`) agar beberapa worker bisa jalan
   bersamaan tanpa mengambil alih job yang masih aktif
+- Profil kualitas audio lewat `config.json`: `codec` (`flac`/`opus`), `quality`
+  (`archive`/`best`/`balanced`/`compact`), `sample_rate`, `channels`. Opus memakai
+  `libopus` VBR, `-application voip`, `-compression_level 10` — CPU-only, input
+  WAV dibaca langsung oleh ffmpeg (memory bounded)
+- Fallback otomatis ke FLAC bila ffmpeg absen atau output Opus gagal verify;
+  WAV sumber tidak pernah dihapus sebelum verify sukses
+- Guard CPU-only di semua perintah ffmpeg: `-hwaccel none`, `-threads 2`,
+  `OMP/MKL/OPENBLAS_NUM_THREADS=1`
+- `tools/bench_codecs.py` — benchmark ukuran/durasi FLAC vs Opus, hasil JSON
+  ditulis ke file (bukan stdout)
 
 ### Diubah
-- Default model Gemini `gemini-2.5-flash` (`gemini-flash-latest` sudah 404)
 - Worker tidak lagi memakai lock global: jumlah worker dibatasi oleh CPU/RAM
   dan kedalaman antrean, lalu exit saat antrean habis
 - Potongan audio panjang ditranskripsi paralel (default 2) dengan hasil tetap
@@ -26,6 +35,11 @@ mengikuti [Semantic Versioning](https://semver.org/).
   lagi sebanding dengan durasi meeting
 - WAV di-flush tiap 5 detik (dulu tiap blok) — lebih ringan I/O/CPU
 - `INDEX.md` dan `worker.last_error` ditulis lewat lock atomik
+- Default finalisasi kini Opus VBR `balanced` (bukan FLAC): ≈14 MB/jam mono
+  vs ≈55 MB/jam FLAC, kualitas ucapan terjaga lewat mode `voip` + VBR.
+  FLAC lossless tetap tersedia via `codec: "flac", quality: "archive"`
+- Output `.opus` dikirim ke Gemini dengan mime `audio/ogg`; Gemini tetap
+  satu-satunya backend transkripsi (tanpa model lokal / GPU inference)
 
 ## [0.2.0] - 2026-09-02
 
