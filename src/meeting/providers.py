@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import os
+import sys
 import threading
 from pathlib import Path
 
@@ -16,6 +17,17 @@ from . import config, media
 # Di bawah ukuran ini, kegagalan create_file boleh fallback ke inline base64.
 INLINE_FALLBACK_MAX_BYTES = 20 * 1024 * 1024
 INLINE_MAX_BYTES = INLINE_FALLBACK_MAX_BYTES
+# Gateway (OpenAI-compatible) hanya menerima inline; batasi mentah agar
+# base64 (+33%) tetap di bawah limit request gateway/Google 20 MB.
+GATEWAY_INLINE_MAX_BYTES = 14 * 1024 * 1024
+
+
+def _normalize_gateway_base(raw: str | None) -> str | None:
+    """Gateway cm-ocr-style = OpenAI-compatible di /v1 (root -> 404)."""
+    if not raw:
+        return None
+    base = str(raw).rstrip("/")
+    return base if base.endswith("/v1") else f"{base}/v1"
 
 _SILENCE_MSG = (
     "audio nyaris hening total — tidak ada suara terdeteksi, transkripsi "
@@ -174,15 +186,41 @@ class LiteLLMProvider:
             import litellm  # malas: ImportError dipropagasi ke factory/dispatch
 
             self._litellm = litellm
-        self.api_base = os.environ.get("LLM_BASE_URL") or None
+        self.gateway_key = os.environ.get("LLM_API_KEY") or None
+        raw_base = os.environ.get("LLM_BASE_URL") or None
+        self.api_base = _normalize_gateway_base(raw_base)
 
-    def _extra_kwargs(self) -> dict:
+    def _extra_kwargs(self, *, gateway: bool = False) -> dict:
         extra: dict = {}
+        if gateway:
+            key = self.gateway_key or self.api_key
+            if key:
+                extra["api_key"] = key
+            if self.api_base:
+                extra["api_base"] = self.api_base
+            return extra
         if self.api_key:
             extra["api_key"] = self.api_key
-        if self.api_base:
-            extra["api_base"] = self.api_base
         return extra
+
+    def _bare_model(self) -> str:
+        return str(self.model).removeprefix("gemini/")
+
+    def _gateway_model(self) -> str:
+        return f"openai/{self._bare_model()}"
+
+    def _direct_chunk(self, chunk_path: Path) -> str:
+        """Fallback google-genai untuk chunk ini (aman: belum ada generation
+        yang tertagih bila kegagalan terjadi sebelum completion sukses)."""
+        from . import transcribe as _tr
+
+        print(
+            "liteLLM gagal untuk chunk ini; fallback ke direct (google-genai).",
+            file=sys.stderr,
+        )
+        return DirectGeminiProvider(
+            model=self._bare_model(), client=_tr._make_client()
+        ).transcribe_chunk(chunk_path)
 
     def transcribe_chunk(self, chunk_path: Path) -> str:
         from . import transcribe as _tr  # lambat: hindari import siklik modul
@@ -204,49 +242,71 @@ class LiteLLMProvider:
         mime = _tr._audio_mime_override(chunk_path) or media.audio_mime(chunk_path) or "application/octet-stream"
         data = Path(chunk_path).read_bytes()
 
-        file_part: dict | None = None
+        def _messages(file_part: dict) -> list[dict]:
+            return [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": _tr.TRANSCRIPT_PROMPT},
+                    {"type": "file", "file": file_part},
+                ],
+            }]
+
+        def _text_of(resp) -> str:
+            text = _lite_response_text(resp).strip()
+            if not text:
+                raise TranscribeError(
+                    "respons liteLLM tanpa teks — job ditandai gagal, tidak ada file kosong ditulis"
+                )
+            return text
+
         try:
-            uploaded = self._litellm.create_file(
-                file=(Path(chunk_path).name, data),
-                purpose="assistants",
-                custom_llm_provider="gemini",
-                **self._extra_kwargs(),
+            if self.api_base:
+                # Gateway OpenAI-compatible: Files create tidak tersedia (404
+                # terverifikasi) — inline base64 untuk chunk kecil saja.
+                if len(data) > GATEWAY_INLINE_MAX_BYTES:
+                    return self._direct_chunk(chunk_path)
+                encoded = base64.b64encode(data).decode("ascii")
+                file_part = {"file_data": f"data:{mime};base64,{encoded}", "format": mime}
+                resp = self._litellm.completion(
+                    model=self._gateway_model(), messages=_messages(file_part),
+                    metadata=_llm_metadata(self.cfg),
+                    **self._extra_kwargs(gateway=True),
+                )
+                return _text_of(resp)
+
+            file_part = None
+            try:
+                uploaded = self._litellm.create_file(
+                    file=(Path(chunk_path).name, data),
+                    purpose="assistants",
+                    custom_llm_provider="gemini",
+                    **self._extra_kwargs(),
+                )
+                fid = _file_id_of(uploaded)
+                if fid:
+                    file_part = {"file_id": fid, "format": mime}
+                elif len(data) > INLINE_FALLBACK_MAX_BYTES:
+                    return self._direct_chunk(chunk_path)
+            except Exception:
+                if len(data) > INLINE_FALLBACK_MAX_BYTES:
+                    return self._direct_chunk(chunk_path)
+                file_part = None  # fallback inline base64 di bawah ambang 20MB
+            if file_part is None:
+                encoded = base64.b64encode(data).decode("ascii")
+                file_part = {"file_data": f"data:{mime};base64,{encoded}", "format": mime}
+            resp = self._litellm.completion(
+                model=self.model, messages=_messages(file_part),
+                metadata=_llm_metadata(self.cfg), **self._extra_kwargs()
             )
-            fid = _file_id_of(uploaded)
-            if fid:
-                file_part = {"file_id": fid, "format": mime}
-            elif len(data) > INLINE_FALLBACK_MAX_BYTES:
-                raise TranscribeError("liteLLM create_file tanpa file id — chunk terlalu besar untuk inline")
+            return _text_of(resp)
         except TranscribeError:
             raise
         except Exception as e:
-            if len(data) > INLINE_FALLBACK_MAX_BYTES:
-                raise _wrap_error(e, "liteLLM create_file gagal") from e
-            file_part = None  # fallback inline base64 di bawah ambang 20MB
-        if file_part is None:
-            encoded = base64.b64encode(data).decode("ascii")
-            file_part = {"file_data": f"data:{mime};base64,{encoded}", "format": mime}
-
-        messages = [{
-            "role": "user",
-            "content": [
-                {"type": "text", "text": _tr.TRANSCRIPT_PROMPT},
-                {"type": "file", "file": file_part},
-            ],
-        }]
-        try:
-            resp = self._litellm.completion(
-                model=self.model, messages=messages,
-                metadata=_llm_metadata(self.cfg), **self._extra_kwargs()
-            )
-        except Exception as e:
-            raise _wrap_error(e, "liteLLM completion gagal") from e
-        text = _lite_response_text(resp).strip()
-        if not text:
-            raise TranscribeError(
-                "respons liteLLM tanpa teks — job ditandai gagal, tidak ada file kosong ditulis"
-            )
-        return text
+            if _is_rate_limited(e):
+                raise _wrap_error(e, "liteLLM gagal") from e
+            # Kegagalan pra-generasi (auth/404/network) aman di-fallback:
+            # completion belum sukses tertagih. Jangan fallback setelah sukses.
+            return self._direct_chunk(chunk_path)
 
 
 def resolve_whisperx_device(pref: str = "auto", torch_module=None) -> tuple[str, str]:
