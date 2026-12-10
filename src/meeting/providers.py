@@ -281,7 +281,9 @@ class LiteLLMProvider:
                 "(salin dari .env.example)."
             )
         mime = _tr._audio_mime_override(chunk_path) or media.audio_mime(chunk_path) or "application/octet-stream"
-        data = Path(chunk_path).read_bytes()
+        # Jangan baca seluruh chunk ke RAM di muka: passthrough video bisa
+        # ratusan MB. Ukuran dari stat; byte hanya dibaca per keping kecil.
+        size = chunk_path.stat().st_size
 
         def _messages(file_part: dict) -> list[dict]:
             return [{
@@ -307,7 +309,7 @@ class LiteLLMProvider:
                 # jadi keping kecil (stream-copy) lalu digabung berurutan.
                 pieces = (
                     [chunk_path]
-                    if len(data) <= GATEWAY_INLINE_MAX_BYTES
+                    if size <= GATEWAY_INLINE_MAX_BYTES
                     else self._split_inline_pieces(chunk_path)
                 )
                 texts: list[str] = []
@@ -325,7 +327,7 @@ class LiteLLMProvider:
                         file_part = {"file_data": f"data:{pmime};base64,{encoded}", "format": pmime}
                         resp = self._litellm.completion(
                             model=self._gateway_model(), messages=_messages(file_part),
-                            metadata=_llm_metadata(self.cfg),
+                            metadata=_llm_metadata(self.cfg), timeout=300,
                             **self._extra_kwargs(gateway=True),
                         )
                         texts.append(_text_of(resp))
@@ -335,6 +337,11 @@ class LiteLLMProvider:
                             piece.unlink(missing_ok=True)
                 return "\n".join(texts)
 
+            if size > INLINE_FALLBACK_MAX_BYTES:
+                # create_file liteLLM butuh bytes di RAM — jangan muat file
+                # besar; google-genai Files meng-stream dari path.
+                return self._direct_chunk(chunk_path)
+            data = Path(chunk_path).read_bytes()
             file_part = None
             try:
                 uploaded = self._litellm.create_file(
@@ -346,18 +353,14 @@ class LiteLLMProvider:
                 fid = _file_id_of(uploaded)
                 if fid:
                     file_part = {"file_id": fid, "format": mime}
-                elif len(data) > INLINE_FALLBACK_MAX_BYTES:
-                    return self._direct_chunk(chunk_path)
             except Exception:
-                if len(data) > INLINE_FALLBACK_MAX_BYTES:
-                    return self._direct_chunk(chunk_path)
                 file_part = None  # fallback inline base64 di bawah ambang 20MB
             if file_part is None:
                 encoded = base64.b64encode(data).decode("ascii")
                 file_part = {"file_data": f"data:{mime};base64,{encoded}", "format": mime}
             resp = self._litellm.completion(
                 model=self.model, messages=_messages(file_part),
-                metadata=_llm_metadata(self.cfg), **self._extra_kwargs()
+                metadata=_llm_metadata(self.cfg), timeout=300, **self._extra_kwargs()
             )
             return _text_of(resp)
         except TranscribeError:
