@@ -48,6 +48,52 @@ tetap mono/stereo seperti sebelumnya.
 
 Hasil: `data/output/<id>/transcript.md` + `INDEX.md`. Audio final di `data/recordings/` — tidak pernah dihapus otomatis.
 
+## Resource & tuning
+
+Semua transkripsi tetap lewat Gemini — tidak ada model lokal, GPU tidak dipakai
+untuk transkripsi. Worker hanya ada saat antrean tidak kosong.
+
+`config.json` (opsional, semua punya default):
+
+    max_workers           4       # worker paralel maksimum (dibatasi cpu//2 dan RAM)
+    max_parallel_chunks   2       # potongan meeting panjang yang diproses bersamaan
+    per_job_memory_mb     256     # anggaran RAM per worker untuk pembatasan
+    thread_cap            2       # OMP/MKL/OPENBLAS_NUM_THREADS
+    flush_interval_sec    5       # interval flush WAV saat merekam (detik)
+    gpu_mode              auto    # auto|off — hanya deteksi kapabilitas, malas
+    analysis_device       cpu     # cpu|gpu — GPU hanya untuk RMS audio (butuh CuPy)
+
+Contoh: `meeting record --max-workers 2`. Benchmark lokal: `python tools/bench_resources.py --out data/bench/resources.json`.
+
+Deteksi GPU hanya membaca kapabilitas (Intel QSV / NVIDIA NVENC / AMD VCN) dan
+tidak mengimpor library GPU. `analysis_device=gpu` memakai CuPy bila tersedia
+dan jatuh ke CPU bila tidak — ini tidak mengubah jalur Gemini.
+
+## Kualitas audio (CPU-only)
+
+Default: Opus VBR `balanced` (32 kbps mono / 64 kbps stereo, `voip`,
+`compression_level 10`) — langsung dari WAV tanpa perantara FLAC, ≈4× lebih kecil
+dari FLAC untuk ucapan 16 kHz. Kualitas maksimum: `quality: "best"` (64/128 kbps).
+Lossless tetap tersedia lewat:
+
+    "codec": "flac",
+    "quality": "archive"
+
+| quality  | bitrate mono/stereo | ≈ MB/jam mono/stereo |
+| archive  | FLAC lossless       | ~55 / ~110           |
+| best     | 64 / 128 kbps       | ~29 / ~58            |
+| balanced | 32 / 64 kbps        | ~14 / ~29            |
+| compact  | 24 / 48 kbps        | ~11 / ~22            |
+
+Kunci tambahan lain: `sample_rate` (default 16000) dan `channels` (`auto`, atau
+`1`/`2`). Gemini tetap satu-satunya backend transkripsi — tidak ada model lokal,
+tidak ada inferensi GPU. Semua perintah ffmpeg memakai `-hwaccel none`,
+`-threads 2`, dan `OMP/MKL/OPENBLAS_NUM_THREADS=1`.
+
+ffmpeg opsional. Bila tidak ada, atau output Opus gagal verify (decode/durasi),
+finalizer otomatis memakai FLAC dengan pesan jelas di stderr. WAV sumber dihapus
+HANYA setelah output terverifikasi bisa dibaca — audio aman dulu, bersih belakangan.
+
 ## Floating record button
 
     meeting button
@@ -57,8 +103,7 @@ Auto-start saat login (opsional): buat shortcut `meeting button` di
 
 ## Troubleshooting
 
-- `ffmpeg` dibutuhkan untuk format eksotis, AAC/mp4/mkv, dan untuk memecah
-  meeting panjang (>20 menit) yang formatnya bukan WAV/FLAC:
-  `winget install ffmpeg`. Tanpa ffmpeg, hasil rekaman tetap FLAC dan file
-  sumber yang didukung tetap diproses langsung
+- `ffmpeg` dibutuhkan untuk default AAC/m4a, codec Opus, format eksotis, dan
+  memecah meeting panjang (>20 menit): `winget install ffmpeg`. Tanpa ffmpeg,
+  rekaman otomatis pakai FLAC dan file sumber yang didukung tetap diproses langsung
 - Worker log: `data/worker.log`; error terakhir: `meeting status`

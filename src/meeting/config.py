@@ -7,10 +7,24 @@ import tempfile
 
 from . import paths
 
+CODEC_CHOICES = ("flac", "opus")
+QUALITY_CHOICES = ("archive", "best", "balanced", "compact")
+
 DEFAULTS: dict = {
     "model": "gemini-2.5-flash",
     "default_source": "mic",
     "mic_device": None,
+    "max_workers": 4,
+    "max_parallel_chunks": 2,
+    "per_job_memory_mb": 256,
+    "thread_cap": 2,
+    "flush_interval_sec": 5.0,
+    "gpu_mode": "auto",
+    "analysis_device": "cpu",
+    "codec": "opus",          # lossy VBR fallback when AAC/ffmpeg unavailable
+    "quality": "balanced",    # best|balanced|compact|archive
+    "sample_rate": 16000,
+    "channels": "auto",       # auto = 1 kanal utk mic/sys, 2 utk --both
     "audio_codec": "aac",
     "container": "auto",
 }

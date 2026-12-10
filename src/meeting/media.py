@@ -16,6 +16,7 @@ AUDIO_MIME = {
     ".mkv": "audio/x-matroska",
     ".webm": "audio/webm",
     ".ogg": "audio/ogg",
+    ".opus": "audio/ogg",
     ".flac": "audio/flac",
     ".wav": "audio/wav",
 }

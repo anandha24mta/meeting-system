@@ -11,7 +11,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import config, devices, indexmd, media, paths, queuer, recorder, recover, session
+from . import codecs, config, devices, indexmd, media, paths, queuer, recorder, recover, session
 
 SUPPORTED_AUDIO = {".mp4", ".mp3", ".m4a", ".flac", ".wav", ".webm", ".ogg"}
 
@@ -32,6 +32,8 @@ def _ffmpeg_preflight(required: bool) -> str | None:
 
 def cmd_record(args) -> int:
     paths.ensure_dirs()  # tmp/ dkk harus ada sebelum check_disk (statvfs butuh path)
+    if getattr(args, "max_workers", None) is not None:
+        config.update(max_workers=args.max_workers)
     cfg = config.load()
     if media.wants_aac(cfg):
         _ffmpeg_preflight(False)
@@ -169,6 +171,8 @@ def _aac_passthrough(src: Path, job_id: str, ext: str, cfg: dict) -> tuple[str, 
 
 
 def cmd_transcribe(args) -> int:
+    if getattr(args, "max_workers", None) is not None:
+        config.update(max_workers=args.max_workers)
     src = Path(args.file)
     if not src.exists():
         _eprint(f"file tidak ditemukan: {src}")
@@ -200,8 +204,9 @@ def cmd_transcribe(args) -> int:
             paths.ensure_dirs()
             out = paths.tmp_dir() / f"{job_id}{ext}.flac"
             rc = subprocess.run(
-                [ffmpeg, "-y", "-i", str(src), "-ac", "1", "-ar", "16000", str(out)],
-                capture_output=True,
+                [ffmpeg, "-y", "-hwaccel", "none", "-i", str(src),
+                 "-ac", "1", "-ar", "16000", "-threads", str(codecs.CPU_THREADS), str(out)],
+                capture_output=True, env=codecs.cpu_env(),
             )
             if rc.returncode != 0 or not out.exists():
                 _eprint(f"ffmpeg gagal mengonversi {src.name}")
@@ -320,10 +325,18 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--mic", action="store_true", help="mikrofon")
     pr.add_argument("--both", action="store_true", help="mic + audio sistem")
     pr.add_argument("--name", default=None, help="nama job (default: tanggal-jam)")
+    pr.add_argument(
+        "--max-workers", type=int, default=None,
+        help="maks worker paralel saat antrean penuh (default: 4, atau config)",
+    )
     pr.set_defaults(func=cmd_record)
 
     pt = sub.add_parser("transcribe", help="transkrip file yang sudah ada")
     pt.add_argument("file")
+    pt.add_argument(
+        "--max-workers", type=int, default=None,
+        help="maks worker paralel saat antrean penuh (default: 4, atau config)",
+    )
     pt.set_defaults(func=cmd_transcribe)
 
     ps = sub.add_parser("status", help="status antrian + sesi")
