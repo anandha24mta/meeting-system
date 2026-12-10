@@ -149,13 +149,18 @@ class LiteLLMProvider:
             raise TranscribeError(
                 f"model liteLLM harus berawalan 'gemini/' (hanya Gemini yang diizinkan): {self.model!r}"
             )
+        self.api_key = _resolve_key(api_key)
+        if litellm_module is None and not self.api_key:
+            raise TranscribeError(
+                "API key Gemini tidak ditemukan. Isi GEMINI_API_KEY di .env "
+                "(salin dari .env.example)."
+            )
         if litellm_module is not None:
             self._litellm = litellm_module
         else:
             import litellm  # malas: ImportError dipropagasi ke factory/dispatch
 
             self._litellm = litellm
-        self.api_key = _resolve_key(api_key)
         self.api_base = os.environ.get("LLM_BASE_URL") or None
 
     def _extra_kwargs(self) -> dict:
