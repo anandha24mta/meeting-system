@@ -13,6 +13,7 @@ dependencies = [
     "sounddevice",
     "soundcard",
     "google-genai",
+    "litellm>=1.80",
 ]
 
 [project.optional-dependencies]
