@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -60,6 +61,65 @@ def _llm_metadata(cfg: dict) -> dict:
     )
     env_tag = str(os.environ.get("LLM_ENV_TAG") or cfg.get("llm_env_tag") or "local")
     return {"tags": [f"service:{service}", f"env:{env_tag}"], "service": service, "env": env_tag}
+
+
+_LITELLM_FORMAT_SUFFIX = (
+    "\n\nFORMAT WAJIB: setiap segmen persis diawali '[MM:SS] Pembicara N: ' "
+    "(contoh [00:03] Pembicara 1: teks). Label pembicara WAJIB di SETIAP "
+    "baris — satu suara tetap 'Pembicara 1:', ganti nomor hanya saat suara "
+    "berubah. Dilarang format durasi Go (0m2s827ms) dan dilarang rentang "
+    "[start - end]; cukup waktu mulai."
+)
+
+_GO_TS_RE = re.compile(
+    r"\[\s*(?:(\d+)\s*m\s*)?(\d+(?:\.\d+)?)\s*s(?:\s*\d+\s*ms)?\s*"
+    r"(?:-\s*(?:\d+\s*m\s*)?\d+(?:\.\d+)?\s*s(?:\s*\d+\s*ms)?\s*)?\]")
+_MMSS_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?::(\d{2}))?\]")
+
+
+def _fmt_ts(total_sec: float) -> str:
+    total = int(round(float(total_sec)))
+    return f"[{total // 60:02d}:{total % 60:02d}]"
+
+
+def _normalize_timestamps(text: str, offset_sec: float = 0.0) -> str:
+    """Samakan output liteLLM dengan direct: '[MM:SS] ...' + geser offset keping.
+
+    Menangani durasi Go ('[ 0m2s827ms ]', rentang '[start - end]') dan
+    '[MM:SS]'/'[H:MM:SS]' yang sudah benar (hanya dirapikan nol di depan)."""
+    def mmss_repl(m: re.Match) -> str:
+        first, second, third = int(m.group(1)), int(m.group(2)), m.group(3)
+        total = first * 3600 + second * 60 + int(third) if third else first * 60 + second
+        return _fmt_ts(offset_sec + total)
+
+    def go_repl(m: re.Match) -> str:
+        return _fmt_ts(offset_sec + int(m.group(1) or 0) * 60 + float(m.group(2)))
+
+    text = _MMSS_RE.sub(mmss_repl, text)
+    return _GO_TS_RE.sub(go_repl, text)
+
+
+_SPEAKER_RE = re.compile(r"^(\[\d+:\d{2}\]\s+)(Pembicara\s+(\d+)\s*:)?", re.IGNORECASE)
+
+
+def _ensure_speakers(text: str, start_speaker: int = 1) -> tuple[str, int]:
+    """Tambahkan label 'Pembicara N:' ke baris bertimestamp tanpa label.
+
+    Memakai nomor terakhir yang terlihat (default 1) — tidak mengarang
+    pergantian speaker baru. Mengembalikan (teks, speaker terakhir)."""
+    current = max(1, int(start_speaker or 1))
+    out: list[str] = []
+    for line in text.splitlines():
+        m = _SPEAKER_RE.match(line)
+        if not m:
+            out.append(line)
+            continue
+        if m.group(3):
+            current = int(m.group(3))
+            out.append(line)
+        else:
+            out.append(f"{m.group(1)}Pembicara {current}: {line[m.end(1):]}")
+    return "\n".join(out), current
 
 
 def _resolve_key(explicit=None):
@@ -289,7 +349,7 @@ class LiteLLMProvider:
             return [{
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": _tr.TRANSCRIPT_PROMPT},
+                    {"type": "text", "text": _tr.TRANSCRIPT_PROMPT + _LITELLM_FORMAT_SUFFIX},
                     {"type": "file", "file": file_part},
                 ],
             }]
@@ -313,8 +373,9 @@ class LiteLLMProvider:
                     else self._split_inline_pieces(chunk_path)
                 )
                 texts: list[str] = []
+                speaker = 1
                 try:
-                    for piece in pieces:
+                    for idx, piece in enumerate(pieces):
                         pdata = Path(piece).read_bytes()
                         if len(pdata) > GATEWAY_INLINE_MAX_BYTES:
                             raise RuntimeError("keping gateway masih terlalu besar untuk inline")
@@ -330,7 +391,11 @@ class LiteLLMProvider:
                             metadata=_llm_metadata(self.cfg), timeout=300,
                             **self._extra_kwargs(gateway=True),
                         )
-                        texts.append(_text_of(resp))
+                        normalized = _normalize_timestamps(
+                            _text_of(resp), offset_sec=idx * 120.0
+                        )
+                        ensured, speaker = _ensure_speakers(normalized, speaker)
+                        texts.append(ensured)
                 finally:
                     for piece in pieces:
                         if piece != chunk_path:
@@ -362,7 +427,7 @@ class LiteLLMProvider:
                 model=self.model, messages=_messages(file_part),
                 metadata=_llm_metadata(self.cfg), timeout=300, **self._extra_kwargs()
             )
-            return _text_of(resp)
+            return _ensure_speakers(_normalize_timestamps(_text_of(resp)))[0]
         except TranscribeError:
             raise
         except Exception as e:

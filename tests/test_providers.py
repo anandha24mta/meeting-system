@@ -302,6 +302,57 @@ def test_gateway_large_chunk_splits_inline_pieces(meeting_home, monkeypatch, key
     assert all(not p.exists() for p in pieces)  # keping sementara dibersihkan
 
 
+def test_normalize_timestamps_matches_direct_format():
+    messy = (
+        "[ 0m2s827ms ] Oke mulai.\n"
+        "[0m7s257ms] Kedua.\n"
+        "[ 1m9s37ms - 1m14s17ms ] Rentang dibuang.\n"
+        "[00:03] Sudah benar.\n"
+        "[0:01:05] Jam dipadatkan."
+    )
+    out = providers._normalize_timestamps(messy)
+    assert out.splitlines() == [
+        "[00:02] Oke mulai.",
+        "[00:07] Kedua.",
+        "[01:09] Rentang dibuang.",
+        "[00:03] Sudah benar.",
+        "[01:05] Jam dipadatkan.",
+    ]
+    shifted = providers._normalize_timestamps("[0m3s16ms] Keping dua.", offset_sec=120)
+    assert shifted == "[02:03] Keping dua."
+
+
+def test_ensure_speakers_fills_and_carries():
+    text = (
+        "[00:02] Halo.\n"
+        "[00:07] Pembicara 2: Jawab.\n"
+        "[00:09] Lanjut dua.\n"
+        "baris preamble tanpa cap waktu"
+    )
+    ensured, last = providers._ensure_speakers(text)
+    assert ensured.splitlines() == [
+        "[00:02] Pembicara 1: Halo.",
+        "[00:07] Pembicara 2: Jawab.",
+        "[00:09] Pembicara 2: Lanjut dua.",
+        "baris preamble tanpa cap waktu",
+    ]
+    assert last == 2
+    carried, _ = providers._ensure_speakers("[00:03] Keping berikut.", start_speaker=last)
+    assert carried == "[00:03] Pembicara 2: Keping berikut."
+
+
+def test_gateway_messy_output_normalized_with_speakers(meeting_home, monkeypatch, key_env, audio_m4a):
+    monkeypatch.setenv("LLM_BASE_URL", "http://localhost:4000")
+    fake = FakeLiteLLM(
+        text="[ 0m2s827ms ] Oke mulai.\n[0m7s257ms] Pembicara 2: Siap."
+    )
+    provider = providers.LiteLLMProvider(config.load(), litellm_module=fake)
+    text = provider.transcribe_chunk(audio_m4a)
+    assert text == "[00:02] Pembicara 1: Oke mulai.\n[00:07] Pembicara 2: Siap."
+    prompt = fake.completion_calls[0]["messages"][0]["content"][0]["text"]
+    assert "FORMAT WAJIB" in prompt and "Pembicara N" in prompt
+
+
 def test_litellm_failure_falls_back_to_direct(meeting_home, monkeypatch, key_env, audio_m4a, capsys):
     monkeypatch.delenv("LLM_BASE_URL", raising=False)
     fake = FakeLiteLLM(
