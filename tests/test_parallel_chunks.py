@@ -42,7 +42,7 @@ class OrderedClient:
     def generate_content(self, *, model, contents):
         name = contents[1].name
         key = next(k for k in ("a", "b", "c") if f"chunk_{k}" in name)
-        delay = {"a": 0.05, "b": 0.01, "c": 0.03}[key]
+        delay = {"a": 0.30, "b": 0.05, "c": 0.15}[key]
         time.sleep(delay)
         return type("R", (), {"text": f"teks-{key}"})()
 

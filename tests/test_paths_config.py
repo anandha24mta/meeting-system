@@ -42,6 +42,12 @@ def test_load_creates_default_on_first_run(meeting_home):
         "quality": "balanced",
         "audio_codec": "aac",
         "container": "auto",
+        "asr_provider": "litellm",
+        "litellm_model": "gemini/gemini-2.5-flash",
+        "service_name": "meeting-transcriber",
+        "whisperx_model": "large-v3-turbo",
+        "whisperx_device": "auto",
+        "whisperx_language": "id",
     }.items():
         assert cfg[key] == value
     assert config_file_json_exists()
