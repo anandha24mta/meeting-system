@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import base64
 import os
+import shutil
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -209,6 +211,45 @@ class LiteLLMProvider:
     def _gateway_model(self) -> str:
         return f"openai/{self._bare_model()}"
 
+    def _split_inline_pieces(self, chunk_path: Path, piece_sec: float = 120.0) -> list[Path]:
+        """Potong chunk besar jadi keping inline-aman via stream-copy (tanpa
+        decode/encode bila codec cocok); gagal copy -> AAC 64k sekali jalan."""
+        from . import transcribe as _tr
+
+        duration = _tr._probe_duration(chunk_path)
+        if not duration or duration <= piece_sec:
+            return [chunk_path]
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            return [chunk_path]
+        from . import paths as _paths
+
+        pieces: list[Path] = []
+        starts = [i * piece_sec for i in range(int(duration // piece_sec) + 1)]
+        for i, start in enumerate(starts):
+            if start >= duration:
+                break
+            out = _paths.tmp_dir() / f"{chunk_path.stem}_gw{i}.m4a"
+            length = min(piece_sec, duration - start)
+            rc = subprocess.run(
+                [ffmpeg, "-y", "-ss", str(start), "-i", str(chunk_path),
+                 "-t", str(length), "-map", "0:a:0", "-vn", "-c:a", "copy", str(out)],
+                capture_output=True,
+            )
+            if rc.returncode != 0 or not out.exists():
+                rc = subprocess.run(
+                    [ffmpeg, "-y", "-ss", str(start), "-i", str(chunk_path),
+                     "-t", str(length), "-map", "0:a:0", "-vn",
+                     "-c:a", "aac", "-b:a", "64k", str(out)],
+                    capture_output=True,
+                )
+            if rc.returncode != 0 or not out.exists():
+                for p in pieces:
+                    p.unlink(missing_ok=True)
+                raise RuntimeError(f"ffmpeg gagal memecah chunk gateway: {chunk_path.name}")
+            pieces.append(out)
+        return pieces or [chunk_path]
+
     def _direct_chunk(self, chunk_path: Path) -> str:
         """Fallback google-genai untuk chunk ini (aman: belum ada generation
         yang tertagih bila kegagalan terjadi sebelum completion sukses)."""
@@ -262,17 +303,37 @@ class LiteLLMProvider:
         try:
             if self.api_base:
                 # Gateway OpenAI-compatible: Files create tidak tersedia (404
-                # terverifikasi) — inline base64 untuk chunk kecil saja.
-                if len(data) > GATEWAY_INLINE_MAX_BYTES:
-                    return self._direct_chunk(chunk_path)
-                encoded = base64.b64encode(data).decode("ascii")
-                file_part = {"file_data": f"data:{mime};base64,{encoded}", "format": mime}
-                resp = self._litellm.completion(
-                    model=self._gateway_model(), messages=_messages(file_part),
-                    metadata=_llm_metadata(self.cfg),
-                    **self._extra_kwargs(gateway=True),
+                # terverifikasi) — inline base64; chunk besar dipecah dulu
+                # jadi keping kecil (stream-copy) lalu digabung berurutan.
+                pieces = (
+                    [chunk_path]
+                    if len(data) <= GATEWAY_INLINE_MAX_BYTES
+                    else self._split_inline_pieces(chunk_path)
                 )
-                return _text_of(resp)
+                texts: list[str] = []
+                try:
+                    for piece in pieces:
+                        pdata = Path(piece).read_bytes()
+                        if len(pdata) > GATEWAY_INLINE_MAX_BYTES:
+                            raise RuntimeError("keping gateway masih terlalu besar untuk inline")
+                        pmime = (
+                            _tr._audio_mime_override(piece)
+                            or media.audio_mime(piece)
+                            or "audio/mp4"
+                        )
+                        encoded = base64.b64encode(pdata).decode("ascii")
+                        file_part = {"file_data": f"data:{pmime};base64,{encoded}", "format": pmime}
+                        resp = self._litellm.completion(
+                            model=self._gateway_model(), messages=_messages(file_part),
+                            metadata=_llm_metadata(self.cfg),
+                            **self._extra_kwargs(gateway=True),
+                        )
+                        texts.append(_text_of(resp))
+                finally:
+                    for piece in pieces:
+                        if piece != chunk_path:
+                            piece.unlink(missing_ok=True)
+                return "\n".join(texts)
 
             file_part = None
             try:
