@@ -276,3 +276,71 @@ def test_silent_audio_rejected_before_litellm_upload(meeting_home, monkeypatch, 
     with pytest.raises(transcribe.TranscribeError, match="hening"):
         provider.transcribe_chunk(silent)
     assert fake.create_calls == [] and fake.completion_calls == []
+
+
+def test_litellm_completion_tagged_with_env_and_service(meeting_home, monkeypatch, key_env, audio_m4a):
+    monkeypatch.delenv("LLM_ENV_TAG", raising=False)
+    monkeypatch.delenv("LLM_SERVICE_NAME", raising=False)
+    fake = FakeLiteLLM()
+    provider = providers.LiteLLMProvider(config.load(), litellm_module=fake)
+    provider.transcribe_chunk(audio_m4a)
+    meta = fake.completion_calls[0]["metadata"]
+    assert meta["tags"] == ["service:meeting-transcriber", "env:local"]
+    assert meta["service"] == "meeting-transcriber" and meta["env"] == "local"
+
+    monkeypatch.setenv("LLM_ENV_TAG", "staging")
+    monkeypatch.setenv("LLM_SERVICE_NAME", "meeting-api")
+    fake2 = FakeLiteLLM()
+    provider2 = providers.LiteLLMProvider(config.load(), litellm_module=fake2)
+    provider2.transcribe_chunk(audio_m4a)
+    assert fake2.completion_calls[0]["metadata"]["tags"] == [
+        "service:meeting-api", "env:staging"
+    ]
+
+
+def test_whisperx_device_resolution():
+    assert providers.resolve_whisperx_device("cpu") == ("cpu", "int8")
+    assert providers.resolve_whisperx_device("cuda") == ("cuda", "float16")
+    no_cuda = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False))
+    assert providers.resolve_whisperx_device("auto", no_cuda) == ("cpu", "int8")
+    yes_cuda = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: True))
+    assert providers.resolve_whisperx_device("auto", yes_cuda) == ("cuda", "float16")
+
+
+class FakeWhisperXModel:
+    def transcribe(self, audio, batch_size=8, language=None):
+        assert language == "id"  # Indonesia utama dari config default
+        return {"segments": [
+            {"start": 0.0, "text": " Halo semuanya. "},
+            {"start": 65.2, "text": "Rapat dimulai."},
+        ]}
+
+
+class FakeWhisperX:
+    def load_model(self, name, device, compute_type=None):
+        self.loaded = (name, device, compute_type)
+        return FakeWhisperXModel()
+
+    def load_audio(self, path):
+        return f"audio:{path}"
+
+
+def test_whisperx_provider_formats_segments(meeting_home, key_env, audio_m4a):
+    fake = FakeWhisperX()
+    cfg = {**config.load(), "whisperx_device": "cpu"}
+    provider = providers.WhisperXProvider(cfg, whisperx_module=fake)
+    # load_audio/load_model dipanggil malas; model ter-cache sekali
+    text = provider.transcribe_chunk(audio_m4a)
+    assert text == "[00:00] Halo semuanya.\n[01:05] Rapat dimulai."
+    assert fake.loaded[0] == "large-v3-turbo"
+    assert fake.loaded[1] == "cpu" and fake.loaded[2] == "int8"
+
+
+def test_whisperx_missing_falls_back_via_transcribe_audio(meeting_home, monkeypatch, key_env, audio_m4a, capsys):
+    paths.ensure_dirs()
+    config.update(asr_provider="whisperx")
+    monkeypatch.setitem(sys.modules, "whisperx", None)
+    monkeypatch.setitem(sys.modules, "litellm", FakeLiteLLM())
+    meta = transcribe.transcribe_audio(audio_m4a, make_job())
+    assert meta["provider"] == "litellm"
+    assert "whisperx" in capsys.readouterr().err.lower()

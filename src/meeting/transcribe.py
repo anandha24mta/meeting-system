@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from . import codecs, config, hwaccel, indexmd, media, paths
-from .providers import DirectGeminiProvider, TranscribeError, get_provider  # re-export utk worker/test
+from .providers import DirectGeminiProvider, TranscribeError, WhisperXProvider, get_provider  # re-export utk worker/test
 
 _AUDIO_MIME = dict(media.AUDIO_MIME)
 _AUDIO_MIME.setdefault(".opus", "audio/ogg")
@@ -325,10 +325,27 @@ def transcribe_audio(audio_path: Path, job: dict, client=None) -> dict:
             )
             provider = DirectGeminiProvider(model=job["model"], client=_make_client())
             provider_label = "direct"
+    elif provider_name == "whisperx":
+        try:
+            provider = WhisperXProvider(cfg)
+        except ImportError:
+            print(
+                "whisperx tidak terpasang; fallback ke liteLLM/direct. "
+                "Install: pip install -e .[local]",
+                file=sys.stderr,
+            )
+            try:
+                provider = get_provider({**cfg, "asr_provider": "litellm"})
+                provider_label = "litellm"
+            except ImportError:
+                provider = DirectGeminiProvider(model=job["model"], client=_make_client())
+                provider_label = "direct"
     elif provider_name == "direct":
         provider = DirectGeminiProvider(model=job["model"], client=_make_client())
     else:
-        raise TranscribeError(f"asr_provider tidak dikenal: {provider_name!r} (litellm|direct)")
+        raise TranscribeError(
+            f"asr_provider tidak dikenal: {provider_name!r} (litellm|direct|whisperx)"
+        )
 
     from . import indexmd as _idx  # durasi utk header
     dur = job.get("duration_sec")
@@ -389,7 +406,7 @@ def transcribe_audio(audio_path: Path, job: dict, client=None) -> dict:
         f"- Durasi: {durasi}\n"
         f"- Device: {job.get('device') or '-'}\n"
         f"- Sumber: {job.get('source')}\n"
-        f"- Model: {job['model']}\n\n---\n\n"
+        f"- Model: {job['model']}\n- Provider: {provider_label}\n\n---\n\n"
     )
     (outdir / "transcript.md").write_text(header + text + "\n", encoding="utf-8")
     (outdir / "transcript.txt").write_text(text + "\n", encoding="utf-8")

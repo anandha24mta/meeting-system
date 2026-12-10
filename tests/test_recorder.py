@@ -105,7 +105,8 @@ def test_record_both_writes_two_wavs_min_duration(meeting_home, monkeypatch, fak
     """--both: dua thread, dua WAV; durasi = min(mic, sys); device_lost False."""
     from meeting import paths, session
     paths.ensure_dirs()
-    monkeypatch.setattr(recorder.time, "sleep", lambda s: session.request_stop())
+    orig_sleep = recorder.time.sleep
+    monkeypatch.setattr(recorder.time, "sleep", lambda s: orig_sleep(0.01))
 
     class FakeMic:
         def recorder(self, *, samplerate, blocksize, channels, exclusive_mode):

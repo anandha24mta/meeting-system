@@ -9,12 +9,18 @@ from . import paths
 
 CODEC_CHOICES = ("flac", "opus")
 QUALITY_CHOICES = ("archive", "best", "balanced", "compact")
-ASR_PROVIDER_CHOICES = ("litellm", "direct")
+ASR_PROVIDER_CHOICES = ("litellm", "direct", "whisperx")
 
 DEFAULTS: dict = {
     "model": "gemini-2.5-flash",
-    "asr_provider": "litellm",       # litellm|direct — direct = google-genai langsung
+    "asr_provider": "litellm",       # litellm|direct|whisperx — direct = google-genai langsung
     "litellm_model": "gemini/gemini-2.5-flash",
+    "service_name": "meeting-transcriber",  # tag service di spend-log liteLLM
+    "llm_env_tag": "",               # bila kosong: env LLM_ENV_TAG, lalu "local"
+    "whisperx_model": "large-v3-turbo",
+    "whisperx_device": "auto",       # auto|cuda|cpu — Ryzen iGPU -> cpu int8
+    "whisperx_language": "id",       # Indonesia utama; English ikut terdeteksi model multilingual
+    "whisperx_batch_size": 8,
     "default_source": "mic",
     "mic_device": None,
     "max_workers": 4,
