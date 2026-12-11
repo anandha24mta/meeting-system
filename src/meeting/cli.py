@@ -243,22 +243,65 @@ def cmd_transcribe(args) -> int:
     return 0
 
 
-def cmd_status(args) -> int:
-    paths.ensure_dirs()
-    pending = len(list(paths.queue_dir("pending").glob("*.json"))) + len(
-        list(paths.queue_dir("pending").glob("*.processing"))
-    )
+def _progress_bar(frac: float, width: int = 20) -> str:
+    # ASCII-only: konsol Windows cp1252 tidak bisa men-encode blok Unicode.
+    filled = max(0, min(width, int(round(max(0.0, min(1.0, frac)) * width))))
+    return "#" * filled + "-" * (width - filled)
+
+
+def _fmt_elapsed(seconds: float) -> str:
+    total = max(0, int(seconds))
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def _status_lines() -> list[str]:
+    import time as _time
+
+    pend_files = sorted(paths.queue_dir("pending").glob("*.json"))
+    proc_files = sorted(paths.queue_dir("pending").glob("*.processing"))
+    pending = len(pend_files) + len(proc_files)
     done = len(list(paths.queue_dir("done").glob("*.json")))
     failed = len(list(paths.queue_dir("failed").glob("*.json")))
-    print(f"antrian — pending: {pending} | done: {done} | failed: {failed}")
-
+    total = pending + done + failed
+    lines = [f"antrian — pending: {pending} | done: {done} | failed: {failed}"]
+    if total:
+        pct = int(round(100 * done / total)) if total else 0
+        lines.append(f"progres [{_progress_bar(done / total)}] {done}/{total} selesai ({pct}%)")
+    for proc in proc_files[:3]:
+        started = proc.stat().st_mtime
+        owner = Path(str(proc) + ".owner")
+        if owner.exists():
+            try:
+                started = float(json.loads(owner.read_text(encoding="utf-8"))["ts"])
+            except Exception:
+                pass
+        elapsed = max(0.0, _time.time() - started)
+        pos = int(elapsed) % 20
+        bar = "".join("#" if i == pos else "-" for i in range(20))
+        lines.append(f"aktif: {proc.name[: -len('.processing')]} [{bar}] {_fmt_elapsed(elapsed)}")
+    if pend_files:
+        lines.append(f"menunggu: {len(pend_files)} job dalam antrean")
     act = session.active()
     if act:
-        print(f"sesi rekam aktif: id {act.get('id')} (mulai {act.get('started_at')})")
-
+        lines.append(f"sesi rekam aktif: id {act.get('id')} (mulai {act.get('started_at')})")
     le = paths.home() / "data" / "worker.last_error"
     if le.exists():
-        print(f"worker error terakhir: {le.read_text(encoding='utf-8').strip()}")
+        lines.append(f"worker error terakhir: {le.read_text(encoding='utf-8').strip()}")
+    return lines
+
+
+def cmd_status(args) -> int:
+    paths.ensure_dirs()
+    if getattr(args, "watch", False):
+        interval = max(0.5, float(getattr(args, "interval", 2.0) or 2.0))
+        try:
+            while True:
+                print("\033[2J\033[H", end="")
+                print("\n".join(_status_lines()))
+                time.sleep(interval)
+        except KeyboardInterrupt:
+            return 0
+    print("\n".join(_status_lines()))
     return 0
 
 
@@ -339,7 +382,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     pt.set_defaults(func=cmd_transcribe)
 
-    ps = sub.add_parser("status", help="status antrian + sesi")
+    ps = sub.add_parser("status", help="status antrean + progres bar")
+    ps.add_argument("--watch", action="store_true", help="perbarui berkala (Ctrl+C berhenti)")
+    ps.add_argument("--interval", type=float, default=2.0, help="interval watch (detik, default 2)")
     ps.set_defaults(func=cmd_status)
 
     pl = sub.add_parser("list", help="daftar meeting dari INDEX.md")
