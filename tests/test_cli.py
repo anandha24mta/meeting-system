@@ -350,6 +350,23 @@ def test_status_counts_and_last_error(meeting_home, capsys):
     assert "API key invalid" in out
 
 
+def test_status_shows_progress_bar(meeting_home, capsys):
+    import json as _json
+
+    paths.ensure_dirs()
+    queuer.enqueue({"id": "done1", "status": "pending"})
+    (paths.queue_dir("pending") / "done1.json").rename(paths.queue_dir("done") / "done1.json")
+    queuer.enqueue({"id": "wait1", "status": "pending"})
+    proc = paths.queue_dir("pending") / "run1.json.processing"
+    proc.write_text(_json.dumps({"id": "run1"}), encoding="utf-8")
+    rc = cli.main(["status"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "progres [" in out and "1/3" in out and "selesai" in out
+    assert "aktif: run1" in out
+    assert "menunggu: 1 job" in out
+
+
 def test_retry_moves_failed_back(meeting_home, monkeypatch, capsys):
     monkeypatch.setattr(cli.queuer, "spawn_worker", lambda: None)
     paths.ensure_dirs()

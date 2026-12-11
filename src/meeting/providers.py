@@ -319,9 +319,18 @@ class LiteLLMProvider:
             "liteLLM gagal untuk chunk ini; fallback ke direct (google-genai).",
             file=sys.stderr,
         )
-        return DirectGeminiProvider(
-            model=self._bare_model(), client=_tr._make_client()
-        ).transcribe_chunk(chunk_path)
+        try:
+            return DirectGeminiProvider(
+                model=self._bare_model(), client=_tr._make_client()
+            ).transcribe_chunk(chunk_path)
+        except TranscribeError as e:
+            # Dibungkus agar tidak terdeteksi fatal worker: fallback gagal =
+            # job ini saja yang gagal (bisa di-retry), bukan config global mati.
+            raise TranscribeError(f"fallback direct gagal: {e}") from e
+        except Exception as e:
+            raise TranscribeError(
+                f"fallback direct gagal: {type(e).__name__}: {e}"
+            ) from e
 
     def transcribe_chunk(self, chunk_path: Path) -> str:
         from . import transcribe as _tr  # lambat: hindari import siklik modul
@@ -388,7 +397,8 @@ class LiteLLMProvider:
                         file_part = {"file_data": f"data:{pmime};base64,{encoded}", "format": pmime}
                         resp = self._litellm.completion(
                             model=self._gateway_model(), messages=_messages(file_part),
-                            metadata=_llm_metadata(self.cfg), timeout=300,
+                            metadata=_llm_metadata(self.cfg),
+                            user=_llm_metadata(self.cfg)["service"], timeout=300,
                             **self._extra_kwargs(gateway=True),
                         )
                         normalized = _normalize_timestamps(
@@ -425,7 +435,9 @@ class LiteLLMProvider:
                 file_part = {"file_data": f"data:{mime};base64,{encoded}", "format": mime}
             resp = self._litellm.completion(
                 model=self.model, messages=_messages(file_part),
-                metadata=_llm_metadata(self.cfg), timeout=300, **self._extra_kwargs()
+                metadata=_llm_metadata(self.cfg),
+                user=_llm_metadata(self.cfg)["service"],
+                timeout=300, **self._extra_kwargs()
             )
             return _ensure_speakers(_normalize_timestamps(_text_of(resp)))[0]
         except TranscribeError:

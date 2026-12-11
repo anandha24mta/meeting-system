@@ -215,7 +215,7 @@ def process(job: dict, job_path: Path) -> None:
             _log("error", f"{job['id']} fatal: {e}")
             raise
         except TranscribeError as e:
-            if "API key" in str(e):
+            if str(e).startswith("API key"):
                 # key invalid = fatal worker, bukan job failure
                 fe = FatalWorkerError(str(e))
                 _write_last_error(str(fe))
