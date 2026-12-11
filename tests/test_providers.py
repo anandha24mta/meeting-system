@@ -388,6 +388,7 @@ def test_litellm_completion_tagged_with_env_and_service(meeting_home, monkeypatc
     meta = fake.completion_calls[0]["metadata"]
     assert meta["tags"] == ["service:meeting-transcriber", "env:local"]
     assert meta["service"] == "meeting-transcriber" and meta["env"] == "local"
+    assert fake.completion_calls[0]["user"] == "meeting-transcriber"
 
     monkeypatch.setenv("LLM_ENV_TAG", "staging")
     monkeypatch.setenv("LLM_SERVICE_NAME", "meeting-api")
@@ -445,3 +446,18 @@ def test_whisperx_missing_falls_back_via_transcribe_audio(meeting_home, monkeypa
     meta = transcribe.transcribe_audio(audio_m4a, make_job())
     assert meta["provider"] == "litellm"
     assert "whisperx" in capsys.readouterr().err.lower()
+
+
+def test_fallback_direct_key_error_is_not_fatal_prefix(meeting_home, monkeypatch, key_env, audio_m4a):
+    monkeypatch.setenv("LLM_BASE_URL", "http://localhost:4000")
+    fake = FakeLiteLLM(completion_error=RuntimeError("gateway down"))
+    provider = providers.LiteLLMProvider(config.load(), litellm_module=fake)
+
+    def no_key():
+        raise transcribe.TranscribeError("API key Gemini tidak ditemukan. Isi GEMINI_API_KEY di .env")
+
+    monkeypatch.setattr(transcribe, "_make_client", no_key)
+    with pytest.raises(transcribe.TranscribeError) as excinfo:
+        provider.transcribe_chunk(audio_m4a)
+    # Worker hanya fatal bila pesan DIAWALI "API key" — fallback dibungkus.
+    assert str(excinfo.value).startswith("fallback direct gagal")
