@@ -123,6 +123,12 @@ def _write_last_error(message: str) -> None:
         target.write_text(message, encoding="utf-8")
 
 
+def _is_spend_cap(e: Exception) -> bool:
+    """Spend-cap bulanan tidak pulih dalam hitungan menit — jangan retry."""
+    text = str(e).lower()
+    return "spending cap" in text or "resource_exhausted" in text
+
+
 def _to_rate_limited(e: Exception) -> bool:
     code = getattr(e, "code", None)
     if code == 429 or "429" in str(e) or "quota" in str(e).lower():
@@ -222,10 +228,10 @@ def process(job: dict, job_path: Path) -> None:
                 _log("error", f"{job['id']} fatal: {fe}")
                 raise fe from e
             last_err = e
-            retryable = _to_rate_limited(e)
+            retryable = _to_rate_limited(e) and not _is_spend_cap(e)
         except Exception as e:  # network, unexpected
             last_err = RateLimitedError(str(e)) if _to_rate_limited(e) else e
-            retryable = _to_rate_limited(e)
+            retryable = _to_rate_limited(e) and not _is_spend_cap(e)
 
         if not retryable:
             break  # error non-429 → langsung failed (spec: tidak ada backoff)

@@ -86,24 +86,26 @@ def update(**kv) -> dict:
     return cfg
 
 
-def api_key() -> str | None:
-    """Baca API key dari .env: GEMINI_API_KEY utama, GOOGLE_GENAI_API_KEY fallback
-    (nama env per-provider ala codebase referensi). Format KEY=VALUE per baris;
-    abaikan yang lain. Kutip yang mengelilingi nilai ("abc"/'abc') dibuang —
-    konvensi .env umum; tanpa ini key terkutip lolos ke provider dan errornya
-    membingungkan. Key tidak pernah di-log/dicetak."""
+def env_value(name: str) -> str | None:
+    """Nilai dari file .env (MEETING_HOME) dulu, lalu environment proses.
+
+    Gateway-only setup (LLM_API_KEY/LLM_BASE_URL di .env, tanpa export shell)
+    tetap terbaca — termasuk oleh worker detached yang tidak melewati uv."""
     path = paths.env_file()
-    found: dict[str, str] = {}
     if path.exists():
         for line in path.read_text(encoding="utf-8").splitlines():
             line = line.strip()
-            for env_name in ("GEMINI_API_KEY", "GOOGLE_GENAI_API_KEY"):
-                if line.startswith(env_name + "=") and env_name not in found:
-                    val = line.split("=", 1)[1].strip()
-                    if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
-                        val = val[1:-1]
-                    found[env_name] = val
-    from_file = found.get("GEMINI_API_KEY") or found.get("GOOGLE_GENAI_API_KEY")
-    if from_file:
-        return from_file
-    return os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_GENAI_API_KEY") or None
+            if line.startswith(name + "="):
+                val = line.split("=", 1)[1].strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+                    val = val[1:-1]
+                if val:
+                    return val
+                break
+    return os.environ.get(name) or None
+
+
+def api_key() -> str | None:
+    """GEMINI_API_KEY utama, GOOGLE_GENAI_API_KEY fallback (file .env lalu env).
+    Key tidak pernah di-log/dicetak."""
+    return env_value("GEMINI_API_KEY") or env_value("GOOGLE_GENAI_API_KEY")

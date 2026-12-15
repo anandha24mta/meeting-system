@@ -335,6 +335,8 @@ adalah `D:\MTA\Project_n_Product\meeting-e2e-data` — kunci tinggal di sana.
 | Gejala | Penyebab & perbaikan |
 |---|---|
 | `API key not valid` | `.env` masih placeholder/kosong — isi `GEMINI_API_KEY` valid |
+| `RESOURCE_EXHAUSTED` / spend cap habis | Kuota proyek Gemini bulanan habis (bukan rate-limit sesaat) — naikkan cap di https://ai.studio/spend atau ganti key/proyek; job gagal cepat tanpa retry sia-sia |
+| `API key Gemini tidak ditemukan` (fatal) | Semua sumber kunci kosong — isi `.env`: `GEMINI_API_KEY` (direct) **atau** `LLM_API_KEY`+`LLM_BASE_URL` (gateway; kini terbaca dari file `.env`, tanpa export shell) |
 | `models/gemini-flash-latest is not found` | ganti `model` → `gemini-2.5-flash` |
 | `Network is unreachable` ke `generativelanguage.googleapis.com` | host API tidak terjangkau dari jaringan ini (keduanya, liteLLM+direct, sama) — coba lagi nanti / jaringan lain |
 | `attempted relative import with no known parent package` | jangan jalankan `src/meeting/cli.py`; pakai `meeting ...` / `python -m meeting.cli ...` |

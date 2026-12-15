@@ -134,6 +134,27 @@ def test_rate_limit_gives_up_after_two_retries(meeting_home, flac, monkeypatch):
     assert "429" in job["error"]
 
 
+def test_spend_cap_fails_fast_without_backoff(meeting_home, flac, monkeypatch):
+    from meeting import paths
+    from meeting.transcribe import TranscribeError
+
+    paths.ensure_dirs()
+    queuer.enqueue(make_job())
+    sleeps = []
+    monkeypatch.setattr(worker.time, "sleep", lambda s: sleeps.append(s))
+    fl = FakeTranscriber(fail_times=99)
+    fl.error = TranscribeError("429 RESOURCE_EXHAUSTED spending cap exceeded")
+    monkeypatch.setattr(worker, "transcribe_audio", fl)
+
+    worker.run_once()
+    assert fl.calls == 1
+    assert sleeps == []
+    job = json.loads(
+        list(paths.queue_dir("failed").glob("*.json"))[0].read_text(encoding="utf-8")
+    )
+    assert "RESOURCE_EXHAUSTED" in job["error"]
+
+
 def test_finalize_failure_routes_job_to_failed(meeting_home, monkeypatch):
     """WAV hilang saat finalisasi → job ke failed/ (bukan loop tanpa batas di pending)."""
     from meeting import paths
