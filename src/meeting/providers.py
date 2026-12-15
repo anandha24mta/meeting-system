@@ -57,9 +57,9 @@ SERVICE_NAME = "meeting-transcriber"
 def _llm_metadata(cfg: dict) -> dict:
     """Tag spend-log LiteLLM agar traceable per env + service (seperti gateway cm-ocr)."""
     service = str(
-        os.environ.get("LLM_SERVICE_NAME") or cfg.get("service_name") or SERVICE_NAME
+        config.env_value("LLM_SERVICE_NAME") or cfg.get("service_name") or SERVICE_NAME
     )
-    env_tag = str(os.environ.get("LLM_ENV_TAG") or cfg.get("llm_env_tag") or "local")
+    env_tag = str(config.env_value("LLM_ENV_TAG") or cfg.get("llm_env_tag") or "local")
     return {"tags": [f"service:{service}", f"env:{env_tag}"], "service": service, "env": env_tag}
 
 
@@ -130,7 +130,7 @@ def _resolve_key(explicit=None):
     key = config.api_key()
     if key:
         return key
-    return os.environ.get("LLM_API_KEY") or None
+    return config.env_value("LLM_API_KEY")
 
 
 def _is_rate_limited(exc: Exception) -> bool:
@@ -141,8 +141,17 @@ def _is_rate_limited(exc: Exception) -> bool:
     return "429" in text or "quota" in text or "rate limit" in text or "ratelimit" in text
 
 
+def _is_spend_cap(exc: Exception) -> bool:
+    """RESOURCE_EXHAUSTED spend-cap bulanan: backoff menit tidak akan pulih."""
+    text = str(exc).lower()
+    return "spending cap" in text or "resource_exhausted" in text
+
+
 def _wrap_error(exc: Exception, context: str) -> TranscribeError:
-    """Rate error tetap terbaca '429' oleh worker (retry backoff)."""
+    """Spend-cap dibungkus tanpa kode 429 agar worker gagal cepat (tanpa retry
+    sia-sia); rate-limit biasa tetap '429' untuk backoff worker."""
+    if _is_spend_cap(exc):
+        return TranscribeError(f"Kuota/spend cap Gemini habis ({context}): {exc}")
     if _is_rate_limited(exc):
         return TranscribeError(f"429 rate-limit liteLLM ({context}): {exc}", code=429)
     return TranscribeError(f"{context}: {exc}")
@@ -239,8 +248,8 @@ class LiteLLMProvider:
         self.api_key = _resolve_key(api_key)
         if litellm_module is None and not self.api_key:
             raise TranscribeError(
-                "API key Gemini tidak ditemukan. Isi GEMINI_API_KEY di .env "
-                "(salin dari .env.example)."
+                "API key tidak ditemukan. Isi GEMINI_API_KEY/GOOGLE_GENAI_API_KEY di .env "
+                "(direct), atau LLM_API_KEY+LLM_BASE_URL untuk gateway liteLLM."
             )
         if litellm_module is not None:
             self._litellm = litellm_module
@@ -248,8 +257,8 @@ class LiteLLMProvider:
             import litellm  # malas: ImportError dipropagasi ke factory/dispatch
 
             self._litellm = litellm
-        self.gateway_key = os.environ.get("LLM_API_KEY") or None
-        raw_base = os.environ.get("LLM_BASE_URL") or None
+        self.gateway_key = config.env_value("LLM_API_KEY")
+        raw_base = config.env_value("LLM_BASE_URL")
         self.api_base = _normalize_gateway_base(raw_base)
 
     def _extra_kwargs(self, *, gateway: bool = False) -> dict:
@@ -346,8 +355,8 @@ class LiteLLMProvider:
         _raise_if_silent(chunk_path)
         if not self.api_key:
             raise TranscribeError(
-                "API key Gemini tidak ditemukan. Isi GEMINI_API_KEY di .env "
-                "(salin dari .env.example)."
+                "API key tidak ditemukan. Isi GEMINI_API_KEY/GOOGLE_GENAI_API_KEY di .env "
+                "(direct), atau LLM_API_KEY+LLM_BASE_URL untuk gateway liteLLM."
             )
         mime = _tr._audio_mime_override(chunk_path) or media.audio_mime(chunk_path) or "application/octet-stream"
         # Jangan baca seluruh chunk ke RAM di muka: passthrough video bisa

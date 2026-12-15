@@ -448,6 +448,23 @@ def test_whisperx_missing_falls_back_via_transcribe_audio(meeting_home, monkeypa
     assert "whisperx" in capsys.readouterr().err.lower()
 
 
+def test_gateway_keys_read_from_env_file_without_shell_env(meeting_home, monkeypatch, audio_m4a):
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_BASE_URL", raising=False)
+    paths.ensure_dirs()
+    paths.env_file().write_text(
+        "LLM_BASE_URL=http://localhost:4000\nLLM_API_KEY=file-gateway-key\n",
+        encoding="utf-8",
+    )
+    fake = FakeLiteLLM()
+    provider = providers.LiteLLMProvider(config.load(), litellm_module=fake)
+    assert provider.gateway_key == "file-gateway-key"
+    assert provider.api_base == "http://localhost:4000/v1"
+    provider.transcribe_chunk(audio_m4a)
+    assert fake.completion_calls[0]["api_key"] == "file-gateway-key"
+    assert fake.completion_calls[0]["api_base"] == "http://localhost:4000/v1"
+
+
 def test_fallback_direct_key_error_is_not_fatal_prefix(meeting_home, monkeypatch, key_env, audio_m4a):
     monkeypatch.setenv("LLM_BASE_URL", "http://localhost:4000")
     fake = FakeLiteLLM(completion_error=RuntimeError("gateway down"))
