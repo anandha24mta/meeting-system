@@ -51,16 +51,39 @@ def _raise_if_silent(chunk_path: Path) -> None:
         raise TranscribeError(_SILENCE_MSG)
 
 
-SERVICE_NAME = "meeting-transcriber"
+SERVICE_NAME = "svc-meeting-transcriber"
+
+
+def _llm_end_user(cfg: dict) -> str:
+    """End-user spend-log seperti cm-ocr (LLM_END_USER, mis. svc-ocr-parser).
+
+    Urutan: env LLM_END_USER → config llm_end_user → service_name → default.
+    Nilai selalu diprefix `svc-` bila belum ada (selaras svc-ocr-parser)."""
+    raw = str(
+        config.env_value("LLM_END_USER")
+        or cfg.get("llm_end_user")
+        or cfg.get("service_name")
+        or SERVICE_NAME
+    )
+    return raw if raw.startswith("svc-") else f"svc-{raw}"
 
 
 def _llm_metadata(cfg: dict) -> dict:
-    """Tag spend-log LiteLLM agar traceable per env + service (seperti gateway cm-ocr)."""
+    """Tag spend-log ala GatewayClient cm-ocr: env + profile + service."""
     service = str(
-        config.env_value("LLM_SERVICE_NAME") or cfg.get("service_name") or SERVICE_NAME
+        config.env_value("LLM_SERVICE_NAME")
+        or _llm_end_user(cfg)
+        or cfg.get("service_name")
+        or SERVICE_NAME
     )
-    env_tag = str(config.env_value("LLM_ENV_TAG") or cfg.get("llm_env_tag") or "local")
-    return {"tags": [f"service:{service}", f"env:{env_tag}"], "service": service, "env": env_tag}
+    if not service.startswith("svc-"):
+        service = f"svc-{service}"
+    env_tag = str(config.env_value("LLM_ENV_TAG") or cfg.get("llm_env_tag") or "dev")
+    return {
+        "tags": [f"env:{env_tag}", "profile:meeting-transcription", f"service:{service}"],
+        "service": service,
+        "env": env_tag,
+    }
 
 
 _LITELLM_FORMAT_SUFFIX = (
@@ -194,7 +217,7 @@ class DirectGeminiProvider:
         if isinstance(model, dict):
             cfg, model = model, model.get("model")
         self.cfg = cfg or {}
-        self.model = model or self.cfg.get("model", "gemini-2.5-flash")
+        self.model = model or self.cfg.get("model", "gemini-3.5-flash-lite")
         self.client = client
 
     def transcribe_chunk(self, chunk_path: Path) -> str:
@@ -231,8 +254,11 @@ class DirectGeminiProvider:
 
 
 class LiteLLMProvider:
-    """Gemini lewat liteLLM Files API (Beta: create saja, tanpa poll/retrieve/
-    delete — file expire 48 jam di sisi provider, best-effort)."""
+    """Gemini lewat liteLLM (default). Bila gateway dikonfigurasi
+    (LLM_BASE_URL), transport memakai OpenAI SDK persis seperti cm-ocr
+    GatewayClient — `user` + `extra_body.metadata.tags` terbukti tercatat
+    di dashboard; jalur LiteLLM SDK menelan keduanya. Tanpa gateway:
+    LiteLLM Files API (create saja, tanpa poll/delete; expire 48 jam)."""
 
     name = "litellm"
 
@@ -240,39 +266,50 @@ class LiteLLMProvider:
         if isinstance(cfg, str):
             model, cfg = cfg, {}
         self.cfg = cfg or {}
-        self.model = model or self.cfg.get("litellm_model") or "gemini/gemini-2.5-flash"
+        self.model = model or self.cfg.get("litellm_model") or "gemini/gemini-3.5-flash-lite"
         if not str(self.model).startswith("gemini/"):
             raise TranscribeError(
                 f"model liteLLM harus berawalan 'gemini/' (hanya Gemini yang diizinkan): {self.model!r}"
             )
         self.api_key = _resolve_key(api_key)
-        if litellm_module is None and not self.api_key:
+        self.gateway_key = config.env_value("LLM_API_KEY")
+        raw_base = config.env_value("LLM_BASE_URL")
+        self.api_base = _normalize_gateway_base(raw_base)
+        _gw_ready = bool(self.gateway_key and raw_base)
+        if litellm_module is None and not self.api_key and not _gw_ready:
             raise TranscribeError(
                 "API key tidak ditemukan. Isi GEMINI_API_KEY/GOOGLE_GENAI_API_KEY di .env "
                 "(direct), atau LLM_API_KEY+LLM_BASE_URL untuk gateway liteLLM."
             )
+        self._gateway_seam = client  # test seam: gateway client palsu (OpenAI-shaped)
         if litellm_module is not None:
             self._litellm = litellm_module
         else:
             import litellm  # malas: ImportError dipropagasi ke factory/dispatch
 
             self._litellm = litellm
-        self.gateway_key = config.env_value("LLM_API_KEY")
-        raw_base = config.env_value("LLM_BASE_URL")
-        self.api_base = _normalize_gateway_base(raw_base)
 
-    def _extra_kwargs(self, *, gateway: bool = False) -> dict:
+    def _extra_kwargs(self) -> dict:
         extra: dict = {}
-        if gateway:
-            key = self.gateway_key or self.api_key
-            if key:
-                extra["api_key"] = key
-            if self.api_base:
-                extra["api_base"] = self.api_base
-            return extra
         if self.api_key:
             extra["api_key"] = self.api_key
         return extra
+
+    def _gateway_client(self):
+        """OpenAI client ala cm-ocr: base_url /v1, max_retries=0 (retry =.run_once worker).
+
+        Client gateway yang di-inject (client=...) dipakai apa adanya; tanpa
+        inject, client OpenAI asli dibuat malas dari gateway key/base."""
+        if getattr(self, "_gateway_seam", None) is not None:
+            return self._gateway_seam  # test seam (FakeGatewayClient)
+        import openai
+
+        return openai.OpenAI(
+            base_url=self.api_base,
+            api_key=self.gateway_key or self.api_key,
+            max_retries=0,
+            timeout=300,
+        )
 
     def _bare_model(self) -> str:
         return str(self.model).removeprefix("gemini/")
@@ -353,7 +390,7 @@ class LiteLLMProvider:
             if supported is False:
                 raise TranscribeError(f"model liteLLM {self.model} tidak mendukung input audio")
         _raise_if_silent(chunk_path)
-        if not self.api_key:
+        if not self.api_key and not self.api_base:
             raise TranscribeError(
                 "API key tidak ditemukan. Isi GEMINI_API_KEY/GOOGLE_GENAI_API_KEY di .env "
                 "(direct), atau LLM_API_KEY+LLM_BASE_URL untuk gateway liteLLM."
@@ -404,11 +441,11 @@ class LiteLLMProvider:
                         )
                         encoded = base64.b64encode(pdata).decode("ascii")
                         file_part = {"file_data": f"data:{pmime};base64,{encoded}", "format": pmime}
-                        resp = self._litellm.completion(
-                            model=self._gateway_model(), messages=_messages(file_part),
-                            metadata=_llm_metadata(self.cfg),
-                            user=_llm_metadata(self.cfg)["service"], timeout=300,
-                            **self._extra_kwargs(gateway=True),
+                        resp = self._gateway_client().chat.completions.create(
+                            model=self._bare_model(), messages=_messages(file_part),
+                            user=_llm_end_user(self.cfg),
+                            extra_body={"metadata": _llm_metadata(self.cfg)},
+                            timeout=300,
                         )
                         normalized = _normalize_timestamps(
                             _text_of(resp), offset_sec=idx * 120.0
@@ -444,8 +481,8 @@ class LiteLLMProvider:
                 file_part = {"file_data": f"data:{mime};base64,{encoded}", "format": mime}
             resp = self._litellm.completion(
                 model=self.model, messages=_messages(file_part),
-                metadata=_llm_metadata(self.cfg),
-                user=_llm_metadata(self.cfg)["service"],
+                user=_llm_end_user(self.cfg),
+                extra_body={"metadata": _llm_metadata(self.cfg)},
                 timeout=300, **self._extra_kwargs()
             )
             return _ensure_speakers(_normalize_timestamps(_text_of(resp)))[0]

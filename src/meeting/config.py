@@ -12,9 +12,9 @@ QUALITY_CHOICES = ("archive", "best", "balanced", "compact")
 ASR_PROVIDER_CHOICES = ("litellm", "direct", "whisperx")
 
 DEFAULTS: dict = {
-    "model": "gemini-2.5-flash",
+    "model": "gemini-3.5-flash-lite",
     "asr_provider": "litellm",       # litellm|direct|whisperx — direct = google-genai langsung
-    "litellm_model": "gemini/gemini-2.5-flash",
+    "litellm_model": "gemini/gemini-3.5-flash-lite",
     "service_name": "meeting-transcriber",  # tag service di spend-log liteLLM
     "llm_env_tag": "",               # bila kosong: env LLM_ENV_TAG, lalu "local"
     "whisperx_model": "large-v3-turbo",

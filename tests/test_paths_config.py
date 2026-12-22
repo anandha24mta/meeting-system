@@ -31,7 +31,7 @@ from meeting import config
 def test_load_creates_default_on_first_run(meeting_home):
     cfg = config.load()
     for key, value in {
-        "model": "gemini-2.5-flash",
+        "model": "gemini-3.5-flash-lite",
         "default_source": "mic",
         "mic_device": None,
         "max_workers": 4,
@@ -43,7 +43,7 @@ def test_load_creates_default_on_first_run(meeting_home):
         "audio_codec": "aac",
         "container": "auto",
         "asr_provider": "litellm",
-        "litellm_model": "gemini/gemini-2.5-flash",
+        "litellm_model": "gemini/gemini-3.5-flash-lite",
         "service_name": "meeting-transcriber",
         "whisperx_model": "large-v3-turbo",
         "whisperx_device": "auto",

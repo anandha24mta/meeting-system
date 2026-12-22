@@ -99,9 +99,9 @@ notepad config.json
 
 | Key | Default | Arti |
 |---|---|---|
-| `model` | `gemini-2.5-flash` | model mode `direct`. Jangan pakai `gemini-flash-latest` (sudah 404) |
+| `model` | `gemini-3.5-flash-lite` | model mode `direct`. Jangan pakai `gemini-flash-latest` (sudah 404) |
 | `asr_provider` | `litellm` | `litellm` \| `direct` \| `whisperx` |
-| `litellm_model` | `gemini/gemini-2.5-flash` | hanya prefix `gemini/` diterima |
+| `litellm_model` | `gemini/gemini-3.5-flash-lite` | hanya prefix `gemini/` diterima |
 | `service_name` / `llm_env_tag` | `meeting-transcriber` / `""` | tag `service:`/`env:`; kosong → env `LLM_*` → `local` |
 | `whisperx_model` | `large-v3-turbo` | multilingual (Indonesia + English) |
 | `whisperx_device` | `auto` | `auto`/`cuda`/`cpu`; tanpa NVIDIA → CPU int8 |
@@ -196,7 +196,7 @@ Perilaku otomatis di dalam worker:
 ### 7a. LiteLLM (default, Gemini-only)
 
 ```json
-{ "asr_provider": "litellm", "litellm_model": "gemini/gemini-2.5-flash" }
+{ "asr_provider": "litellm", "litellm_model": "gemini/gemini-3.5-flash-lite" }
 ```
 
 - Upload lewat LiteLLM Files API (`create_file`), lalu `completion` dengan
@@ -214,7 +214,7 @@ Perilaku otomatis di dalam worker:
 ### 7b. Direct google-genai
 
 ```json
-{ "asr_provider": "direct", "model": "gemini-2.5-flash" }
+{ "asr_provider": "direct", "model": "gemini-3.5-flash-lite" }
 ```
 
 Jalur klasik: `files.upload` → poll `ACTIVE` → `generate_content` → `delete`.
@@ -337,7 +337,7 @@ adalah `D:\MTA\Project_n_Product\meeting-e2e-data` — kunci tinggal di sana.
 | `API key not valid` | `.env` masih placeholder/kosong — isi `GEMINI_API_KEY` valid |
 | `RESOURCE_EXHAUSTED` / spend cap habis | Kuota proyek Gemini bulanan habis (bukan rate-limit sesaat) — naikkan cap di https://ai.studio/spend atau ganti key/proyek; job gagal cepat tanpa retry sia-sia |
 | `API key Gemini tidak ditemukan` (fatal) | Semua sumber kunci kosong — isi `.env`: `GEMINI_API_KEY` (direct) **atau** `LLM_API_KEY`+`LLM_BASE_URL` (gateway; kini terbaca dari file `.env`, tanpa export shell) |
-| `models/gemini-flash-latest is not found` | ganti `model` → `gemini-2.5-flash` |
+| `models/gemini-flash-latest is not found` | ganti `model` → `gemini-3.5-flash-lite` |
 | `Network is unreachable` ke `generativelanguage.googleapis.com` | host API tidak terjangkau dari jaringan ini (keduanya, liteLLM+direct, sama) — coba lagi nanti / jaringan lain |
 | `attempted relative import with no known parent package` | jangan jalankan `src/meeting/cli.py`; pakai `meeting ...` / `python -m meeting.cli ...` |
 | `unrecognized arguments: --status` | `status` adalah subcommand: `meeting status` |
