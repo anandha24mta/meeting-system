@@ -20,8 +20,8 @@ Default finalisasi: WAV direkam lalu **langsung** di-encode sekali ke AAC-LC VBR
 
 | `asr_provider` | Default model | Kapan dipakai |
 |---|---|---|
-| `litellm` (default) | `gemini/gemini-2.5-flash` | Gemini lewat LiteLLM; hanya prefix `gemini/` yang diterima |
-| `direct` | `gemini-2.5-flash` | `google-genai` langsung (Files API penuh: upload → poll → generate → delete) |
+| `litellm` (default) | `gemini/gemini-3.5-flash-lite` | Gemini lewat LiteLLM; hanya prefix `gemini/` yang diterima |
+| `direct` | `gemini-3.5-flash-lite` | `google-genai` langsung (Files API penuh: upload → poll → generate → delete) |
 | `whisperx` | `large-v3-turbo`, bahasa `id` | Offline lokal; dirancang CPU int8 / CUDA auto, cocok Ryzen iGPU |
 
 - **LiteLLM tagging:** setiap `completion` diberi metadata `tags=["service:<service_name>", "env:<llm_env_tag>"]` (+ field `service`/`env`) agar spend-log tertelusur seperti di gateway cm-ocr. Atur via `service_name`/`llm_env_tag` di `config.json` atau env `LLM_SERVICE_NAME`/`LLM_ENV_TAG` (bila kosong → `local`).
@@ -71,9 +71,9 @@ Salin [`config.example.json`](config.example.json) → `config.json`, sesuaikan:
 
 | Key | Default | Fungsi |
 |---|---|---|
-| `model` | `gemini-2.5-flash` | model mode `direct` (jangan pakai `gemini-flash-latest`, sudah 404) |
+| `model` | `gemini-3.5-flash-lite` | model mode `direct` (jangan pakai `gemini-flash-latest`, sudah 404) |
 | `asr_provider` | `litellm` | `litellm` \| `direct` \| `whisperx` |
-| `litellm_model` | `gemini/gemini-2.5-flash` | wajib prefix `gemini/` |
+| `litellm_model` | `gemini/gemini-3.5-flash-lite` | wajib prefix `gemini/` |
 | `service_name` / `llm_env_tag` | `meeting-transcriber` / `""` | tag spend-log LiteLLM (`env:`, `service:`) |
 | `whisperx_model` / `_device` / `_language` / `_batch_size` | `large-v3-turbo` / `auto` / `id` / `8` | model lokal multilingual; `auto` = CUDA bila ada else CPU int8 |
 | `audio_codec` / `container` | `aac` / `auto` | format final rekaman |
@@ -100,7 +100,7 @@ Auto-start saat login (opsional): buat shortcut `meeting button` di `shell:start
 ## Troubleshooting
 
 - `ffmpeg` dibutuhkan untuk AAC/Opus/mp4/mkv dan memecah meeting panjang: `winget install ffmpeg`. Tanpa ffmpeg, rekaman jatuh ke FLAC dan file terdukung tetap diproses.
-- `API key not valid` → isi `.env` dengan benar; `models/... is not found` → pakai `gemini-2.5-flash`.
+- `API key not valid` → isi `.env` dengan benar; `models/... is not found` → pakai `gemini-3.5-flash-lite`.
 - Jangan jalankan `src/meeting/cli.py` langsung (`attempted relative import`) — pakai `meeting <command>` atau `python -m meeting.cli <command>`; `status` adalah subcommand, bukan `--status`.
 - `whisperx tidak terpasang` → `pip install -e .[local]`; pastikan `whisperx_language` sesuai (`"id"` default, `null` = auto).
 - Worker log: `data/worker.log`; error terakhir: `meeting status`.

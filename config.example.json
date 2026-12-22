@@ -1,7 +1,7 @@
 {
-  "model": "gemini-2.5-flash",
+  "model": "gemini-3.5-flash-lite",
   "asr_provider": "litellm",
-  "litellm_model": "gemini/gemini-2.5-flash",
+  "litellm_model": "gemini/gemini-3.5-flash-lite",
   "service_name": "meeting-transcriber",
   "llm_env_tag": "",
   "whisperx_model": "large-v3-turbo",

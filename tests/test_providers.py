@@ -41,6 +41,24 @@ class FakeLiteLLMNoSupports(FakeLiteLLM):
     supports_audio_input = None  # atribut absen secara efektif (bukan callable)
 
 
+class FakeGatewayClient:
+    """Bentuk OpenAI SDK (chat.completions.create) — jalur gateway cm-ocr."""
+
+    def __init__(self, text="Halo gateway."):
+        self.text = text
+        self.calls = []
+        outer = self
+
+        class Completions:
+            def create(self, **kw):
+                outer.calls.append(kw)
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content=outer.text))]
+                )
+
+        self.chat = SimpleNamespace(completions=Completions())
+
+
 class FakeDirectClient:
     def __init__(self, text="Halo dari direct."):
         outer = self
@@ -90,7 +108,7 @@ def make_job():
         "audio": "recordings/a.m4a",
         "duration_sec": 60.0,
         "device": "Headset (Jabra)",
-        "model": "gemini-2.5-flash",
+        "model": "gemini-3.5-flash-lite",
         "status": "pending",
     }
 
@@ -103,7 +121,7 @@ def test_get_provider_defaults_to_litellm(meeting_home, monkeypatch, key_env):
     _install_fake(monkeypatch, FakeLiteLLM())
     provider = providers.get_provider(config.load())
     assert isinstance(provider, providers.LiteLLMProvider)
-    assert provider.model == "gemini/gemini-2.5-flash"
+    assert provider.model == "gemini/gemini-3.5-flash-lite"
 
     direct = providers.get_provider({**config.load(), "asr_provider": "direct"})
     assert isinstance(direct, providers.DirectGeminiProvider)
@@ -116,7 +134,7 @@ def test_default_dispatch_uses_litellm_via_transcribe_audio(meeting_home, monkey
     meta = transcribe.transcribe_audio(audio_m4a, make_job())
 
     assert meta["provider"] == "litellm"
-    assert meta["litellm_model"] == "gemini/gemini-2.5-flash"
+    assert meta["litellm_model"] == "gemini/gemini-3.5-flash-lite"
     assert len(fake.create_calls) == 1
     create_kw = fake.create_calls[0]
     assert create_kw["purpose"] == "assistants"
@@ -124,7 +142,7 @@ def test_default_dispatch_uses_litellm_via_transcribe_audio(meeting_home, monkey
     name, data = create_kw["file"]
     assert name == "potongan.m4a" and data == b"fake-audio-bytes"
     comp = fake.completion_calls[0]
-    assert comp["model"] == "gemini/gemini-2.5-flash"
+    assert comp["model"] == "gemini/gemini-3.5-flash-lite"
     file_part = comp["messages"][0]["content"][1]
     assert file_part["type"] == "file"
     assert file_part["file"] == {"file_id": "files/fake-1", "format": "audio/mp4"}
@@ -261,14 +279,16 @@ def test_llm_api_key_env_fallback_when_no_env_key(meeting_home, monkeypatch, aud
 def test_llm_base_url_passed_as_api_base(meeting_home, monkeypatch, key_env, audio_m4a):
     monkeypatch.setenv("LLM_BASE_URL", "http://localhost:4000")
     fake = FakeLiteLLM()
-    provider = providers.LiteLLMProvider(config.load(), litellm_module=fake)
+    gw = FakeGatewayClient()
+    provider = providers.LiteLLMProvider(config.load(), litellm_module=fake, client=gw)
     provider.transcribe_chunk(audio_m4a)
-    # Gateway OpenAI-compatible: tanpa create_file (404 terverifikasi),
-    # inline + api_base dinormalisasi ke /v1, model openai/<bare>.
-    assert fake.create_calls == []
-    assert fake.completion_calls[0]["api_base"] == "http://localhost:4000/v1"
-    assert fake.completion_calls[0]["model"] == "openai/gemini-2.5-flash"
-    file_dict = fake.completion_calls[0]["messages"][0]["content"][1]["file"]
+    # Gateway via OpenAI SDK (seperti cm-ocr): tanpa create_file, model bare,
+    # user + extra_body.metadata.tags utuh ke wire.
+    assert fake.create_calls == [] and fake.completion_calls == []
+    assert len(gw.calls) == 1
+    assert gw.calls[0]["model"] == "gemini-3.5-flash-lite"
+    assert gw.calls[0]["user"] == "svc-meeting-transcriber"
+    file_dict = gw.calls[0]["messages"][0]["content"][1]["file"]
     assert file_dict["file_data"].startswith("data:audio/mp4;base64,")
 
 
@@ -293,12 +313,13 @@ def test_gateway_large_chunk_splits_inline_pieces(meeting_home, monkeypatch, key
         p.write_bytes(content)
         pieces.append(p)
     fake = FakeLiteLLM(text="Halo gateway.")
-    provider = providers.LiteLLMProvider(config.load(), litellm_module=fake)
+    gw = FakeGatewayClient(text="Halo gateway.")
+    provider = providers.LiteLLMProvider(config.load(), litellm_module=fake, client=gw)
     monkeypatch.setattr(provider, "_split_inline_pieces", lambda path: pieces)
     text = provider.transcribe_chunk(audio_m4a)
     assert text == "Halo gateway.\nHalo gateway."
-    assert len(fake.completion_calls) == 2
-    assert fake.create_calls == []
+    assert len(gw.calls) == 2
+    assert fake.create_calls == [] and fake.completion_calls == []
     assert all(not p.exists() for p in pieces)  # keping sementara dibersihkan
 
 
@@ -346,10 +367,11 @@ def test_gateway_messy_output_normalized_with_speakers(meeting_home, monkeypatch
     fake = FakeLiteLLM(
         text="[ 0m2s827ms ] Oke mulai.\n[0m7s257ms] Pembicara 2: Siap."
     )
-    provider = providers.LiteLLMProvider(config.load(), litellm_module=fake)
+    gw = FakeGatewayClient(text="[ 0m2s827ms ] Oke mulai.\n[0m7s257ms] Pembicara 2: Siap.")
+    provider = providers.LiteLLMProvider(config.load(), litellm_module=fake, client=gw)
     text = provider.transcribe_chunk(audio_m4a)
     assert text == "[00:02] Pembicara 1: Oke mulai.\n[00:07] Pembicara 2: Siap."
-    prompt = fake.completion_calls[0]["messages"][0]["content"][0]["text"]
+    prompt = gw.calls[0]["messages"][0]["content"][0]["text"]
     assert "FORMAT WAJIB" in prompt and "Pembicara N" in prompt
 
 
@@ -382,21 +404,25 @@ def test_silent_audio_rejected_before_litellm_upload(meeting_home, monkeypatch, 
 def test_litellm_completion_tagged_with_env_and_service(meeting_home, monkeypatch, key_env, audio_m4a):
     monkeypatch.delenv("LLM_ENV_TAG", raising=False)
     monkeypatch.delenv("LLM_SERVICE_NAME", raising=False)
+    monkeypatch.delenv("LLM_END_USER", raising=False)
     fake = FakeLiteLLM()
     provider = providers.LiteLLMProvider(config.load(), litellm_module=fake)
     provider.transcribe_chunk(audio_m4a)
-    meta = fake.completion_calls[0]["metadata"]
-    assert meta["tags"] == ["service:meeting-transcriber", "env:local"]
-    assert meta["service"] == "meeting-transcriber" and meta["env"] == "local"
-    assert fake.completion_calls[0]["user"] == "meeting-transcriber"
+    call = fake.completion_calls[0]
+    assert call["user"] == "svc-meeting-transcriber"
+    meta = call["extra_body"]["metadata"]
+    assert meta["tags"] == [
+        "env:dev", "profile:meeting-transcription", "service:svc-meeting-transcriber"
+    ]
+    assert meta["service"] == "svc-meeting-transcriber" and meta["env"] == "dev"
 
     monkeypatch.setenv("LLM_ENV_TAG", "staging")
     monkeypatch.setenv("LLM_SERVICE_NAME", "meeting-api")
     fake2 = FakeLiteLLM()
     provider2 = providers.LiteLLMProvider(config.load(), litellm_module=fake2)
     provider2.transcribe_chunk(audio_m4a)
-    assert fake2.completion_calls[0]["metadata"]["tags"] == [
-        "service:meeting-api", "env:staging"
+    assert fake2.completion_calls[0]["extra_body"]["metadata"]["tags"] == [
+        "env:staging", "profile:meeting-transcription", "service:svc-meeting-api"
     ]
 
 
@@ -457,12 +483,28 @@ def test_gateway_keys_read_from_env_file_without_shell_env(meeting_home, monkeyp
         encoding="utf-8",
     )
     fake = FakeLiteLLM()
-    provider = providers.LiteLLMProvider(config.load(), litellm_module=fake)
+    gw = FakeGatewayClient()
+    provider = providers.LiteLLMProvider(config.load(), litellm_module=fake, client=gw)
     assert provider.gateway_key == "file-gateway-key"
     assert provider.api_base == "http://localhost:4000/v1"
     provider.transcribe_chunk(audio_m4a)
-    assert fake.completion_calls[0]["api_key"] == "file-gateway-key"
-    assert fake.completion_calls[0]["api_base"] == "http://localhost:4000/v1"
+    assert len(gw.calls) == 1
+    assert fake.completion_calls == []
+
+
+def test_gateway_only_file_keys_no_shell_env(meeting_home, monkeypatch, audio_m4a):
+    """Gateway-only .env (tanpa GEMINI key/file): provider jalan via gateway."""
+    for name in ("GEMINI_API_KEY", "GOOGLE_GENAI_API_KEY", "LLM_API_KEY", "LLM_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    paths.ensure_dirs()
+    paths.env_file().write_text(
+        "LLM_BASE_URL=http://localhost:4000\nLLM_API_KEY=file-gateway-key\n",
+        encoding="utf-8",
+    )
+    gw = FakeGatewayClient(text="Halo gateway saja.")
+    provider = providers.LiteLLMProvider(config.load(), litellm_module=FakeLiteLLM(), client=gw)
+    assert provider.transcribe_chunk(audio_m4a) == "Halo gateway saja."
+    assert len(gw.calls) == 1
 
 
 def test_fallback_direct_key_error_is_not_fatal_prefix(meeting_home, monkeypatch, key_env, audio_m4a):
