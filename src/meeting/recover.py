@@ -110,15 +110,20 @@ def _discard(cands: list[Path]) -> None:
 
 
 def _wav_paths(meta: dict) -> list[Path]:
-    """Union: glob tmp/<id>_mic.wav & tmp/<id>_sys.wav + wav_paths dari session
-    file (relatif diresolve thd home()/data/). Producer menulis `wav_paths: []`
-    saat start dan tidak pernah meng-update file — glob adalah sumber utama."""
+    """Urutan: segmen terurut per sumber (mic lalu sys) > wav legacy >
+    wav_paths session. Segmen yatim yang tidak di-manifest tetap ikut via glob."""
+    from . import recorder
+
     out: list[Path] = []
     tmp = paths.tmp_dir()
     jid = str(meta.get("id", ""))
+    for stem in (f"{jid}_mic", f"{jid}_sys"):
+        for p in recorder.segments_of(tmp / stem):
+            if p not in out:
+                out.append(p)
     for name in (f"{jid}_mic.wav", f"{jid}_sys.wav"):
         p = tmp / name
-        if p.exists():
+        if p.exists() and p not in out:
             out.append(p)
     for w in meta.get("wav_paths", []) or []:
         p = Path(w)
@@ -129,16 +134,20 @@ def _wav_paths(meta: dict) -> list[Path]:
 
 
 def _frames(cands: list[Path]) -> int:
-    import soundfile as sf
+    """Total frame jalur terpanjang per sumber (bukan jumlah semua file).
 
-    total = 0
-    for w in cands:
-        if w.exists():
-            try:
-                total = max(total, sf.info(w).frames)
-            except Exception:
-                pass
-    return total
+    Segmen satu sumber dijumlahkan; mic dan sys dibandingkan sebagai max."""
+    from . import recorder
+
+    mic = [p for p in cands if "_mic" in p.name]
+    sys_ = [p for p in cands if "_sys" in p.name]
+    other = [p for p in cands if "_mic" not in p.name and "_sys" not in p.name]
+    parts = [
+        recorder._total_frames(mic) if mic else 0,
+        recorder._total_frames(sys_) if sys_ else 0,
+        recorder._total_frames(other) if other else 0,
+    ]
+    return max(parts)
 
 
 def _current_model() -> str:

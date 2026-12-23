@@ -112,6 +112,7 @@ notepad config.json
 | `max_workers` / `max_parallel_chunks` | `4` / `2` | konkurensi (dibatasi CPU/RAM) |
 | `per_job_memory_mb` / `thread_cap` | `256` / `2` | anggaran RAM + cap thread BLAS/ffmpeg |
 | `flush_interval_sec` | `5` | flush WAV saat merekam (detik) |
+| `segment_sec` | `60` | rotasi segmen WAV ala OBS; segmen selesai terkunci, crash hanya kehilangan segmen aktif |
 | `gpu_mode` / `analysis_device` | `auto` / `cpu` | deteksi malas; `gpu` hanya RMS audio (CuPy) |
 | `sample_rate` / `channels` | `16000` / `auto` | jalur Opus |
 

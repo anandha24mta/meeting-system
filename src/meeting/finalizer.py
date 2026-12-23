@@ -41,58 +41,77 @@ def _uses_opus(cfg: dict) -> bool:
     )
 
 
-def _merge_to_temp_wav(wavs: list[Path], out: Path, chunk: int = 1 << 16) -> None:
-    """Gabung mono → WAV stereo per blok: memory bounded, tanpa array sepanjang file."""
-    out.parent.mkdir(parents=True, exist_ok=True)
-    readers = []
-    try:
-        for w in wavs:
-            readers.append(sf.SoundFile(str(w), "r"))
-        sr = readers[0].samplerate
-        with sf.SoundFile(str(out), "w", samplerate=sr, channels=len(readers),
-                          subtype="PCM_16") as dst:
+def _channel_reader(paths: list[Path]):
+    """Reader virtual satu kanal: sambung segmen berurutan tanpa load penuh."""
+    for p in paths:
+        with sf.SoundFile(str(p), "r") as handle:
             while True:
-                blocks = [r.read(chunk, dtype="float32") for r in readers]
-                if not any(len(b) for b in blocks):
+                block = handle.read(1 << 16, dtype="float32")
+                if len(block) == 0:
                     break
-                n = max(len(b) for b in blocks)
-                merged = np.zeros((n, len(blocks)), dtype=np.float32)
-                for i, b in enumerate(blocks):
-                    if b.size == 0:
-                        continue
-                    if b.ndim > 1:  # input multi-kanal → mixdown ke mono
-                        b = b.mean(axis=1)
-                    merged[: len(b), i] = b
-                dst.write(merged)
-    finally:
-        for r in readers:
-            r.close()
+                yield block
+
+
+def _merge_to_temp_wav(wavs: list[Path], out: Path, chunk: int = 1 << 16) -> None:
+    """Gabung kanal logis (segmen mic/sys) → WAV per blok: memory bounded."""
+    groups = group_channels(wavs)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    gens = [_channel_reader(g) for g in groups]
+    iters = [iter(g) for g in gens]
+    sr = 16000
+    with sf.SoundFile(str(out), "w", samplerate=sr, channels=len(groups),
+                      subtype="PCM_16") as dst:
+        while True:
+            blocks = []
+            for it in iters:
+                try:
+                    blocks.append(next(it))
+                except StopIteration:
+                    blocks.append(np.zeros(0, dtype=np.float32))
+            if not any(len(b) for b in blocks):
+                break
+            n = max(len(b) for b in blocks)
+            merged = np.zeros((n, len(blocks)), dtype=np.float32)
+            for i, b in enumerate(blocks):
+                if b.size == 0:
+                    continue
+                if b.ndim > 1:  # input multi-kanal → mixdown ke mono
+                    b = b.mean(axis=1)
+                merged[: len(b), i] = b
+            dst.write(merged)
 
 
 def _finalize_flac(wav_paths: list[Path], out_stem: str, cfg: dict) -> Path:
     out_path = paths.recordings_dir() / f"{out_stem}.flac"
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    readers: list[sf.SoundFile] = []
+    groups = group_channels(wav_paths)
+    n_channels = cfg.get("_n_channels", len(groups))
+    for group in groups:
+        for wav in group:
+            info = sf.info(wav)
+            if info.samplerate != 16000:
+                raise FinalizeError(
+                    f"{wav.name}: samplerate {info.samplerate}, harap 16000 (recorder selalu menulis 16k)"
+                )
     writer: sf.SoundFile | None = None
     try:
-        for wav in wav_paths:
-            reader = sf.SoundFile(str(wav), mode="r")
-            if reader.samplerate != 16000:
-                raise FinalizeError(
-                    f"{wav.name}: samplerate {reader.samplerate}, harap 16000 (recorder selalu menulis 16k)"
-                )
-            readers.append(reader)
         writer = sf.SoundFile(
             str(out_path), mode="w", samplerate=16000,
-            channels=len(readers), subtype="PCM_16", format="FLAC",
+            channels=n_channels, subtype="PCM_16", format="FLAC",
         )
+        readers = [_channel_reader(g) for g in groups]
         while True:
-            blocks = [reader.read(BLOCK_FRAMES, dtype="float32") for reader in readers]
+            blocks = []
+            for gen in readers:
+                try:
+                    blocks.append(next(gen))
+                except StopIteration:
+                    blocks.append(np.zeros(0, dtype=np.float32))
             if not any(len(block) for block in blocks):
                 break
             n = max(len(block) for block in blocks)
-            merged = np.zeros((n, len(readers)), dtype=np.float32)
+            merged = np.zeros((n, len(blocks)), dtype=np.float32)
             for i, block in enumerate(blocks):
                 if block.ndim > 1:
                     block = block.mean(axis=1)
@@ -104,13 +123,11 @@ def _finalize_flac(wav_paths: list[Path], out_stem: str, cfg: dict) -> Path:
         out_path.unlink(missing_ok=True)
         raise
     finally:
-        for reader in readers:
-            reader.close()
         if writer is not None:
             writer.close()
 
     info = sf.info(out_path)
-    if info.frames == 0 or info.samplerate != 16000 or info.channels != len(wav_paths):
+    if info.frames == 0 or info.samplerate != 16000 or info.channels != n_channels:
         out_path.unlink(missing_ok=True)
         raise FinalizeError(f"FLAC gagal verify: {out_path.name}")
 
@@ -123,7 +140,7 @@ def _finalize_opus(wav_paths: list[Path], out_stem: str, cfg: dict) -> Path:
     quality = cfg["quality"]
     cfg_channels = cfg.get("channels", "auto")
     channels = cfg_channels if isinstance(cfg_channels, int) and cfg_channels in (1, 2) \
-        else (1 if len(wav_paths) == 1 else 2)
+        else min(2, max(1, int(cfg.get("_n_channels", min(2, len(wav_paths))))))
     samplerate = int(cfg.get("sample_rate") or 16000)
     bitrate = codecs.opus_bitrate(quality, channels)
 
@@ -133,6 +150,7 @@ def _finalize_opus(wav_paths: list[Path], out_stem: str, cfg: dict) -> Path:
     temp_wav: Path | None = None
     reason: str | None = None
     try:
+        groups = group_channels(wav_paths)
         if len(wav_paths) == 1 and channels == 1:
             src = wav_paths[0]  # ffmpeg baca file langsung — tidak ada array numpy penuh
         else:
@@ -146,7 +164,11 @@ def _finalize_opus(wav_paths: list[Path], out_stem: str, cfg: dict) -> Path:
         )
 
         # verify durasi/frame + decode penuh SEBELUM hapus WAV
-        src_duration = max((codecs.probe_duration(w) or 0.0) for w in wav_paths)
+        _groups = group_channels(wav_paths)
+        src_duration = max(
+            (sum(codecs.probe_duration(w) or 0.0 for w in g) for g in _groups),
+            default=0.0,
+        )
         duration = codecs.probe_duration(out_path)
         drift = abs(duration - src_duration) if duration and src_duration else 0.0
         if (
@@ -171,6 +193,28 @@ def _finalize_opus(wav_paths: list[Path], out_stem: str, cfg: dict) -> Path:
     return out_path
 
 
+def group_channels(wav_paths: list[Path]) -> list[list[Path]]:
+    """Kelompokkan file input menjadi kanal logis.
+
+    Segmen recorder (<id>_mic_000.wav, <id>_mic_001.wav, ...) adalah SATU
+    kanal yang disambung urut waktu; file legacy mono non-segmen masing-masing
+    satu kanal (mic=sys lama tetap 2 kanal)."""
+    groups: list[list[Path]] = []
+    by_stem: dict[str, list[Path]] = {}
+    for p in wav_paths:
+        name = p.name
+        if "_seg_" in name or (
+            "_mic_" in name or "_sys_" in name
+        ) and name.rsplit("_", 1)[-1].removesuffix(".wav").isdigit():
+            stem = name.rsplit("_", 1)[0]
+            by_stem.setdefault(stem, []).append(p)
+        else:
+            groups.append([p])
+    for stem in by_stem:
+        groups.append(sorted(by_stem[stem]))
+    return groups
+
+
 def finalize(wav_paths: list[Path], out_stem: str, cfg: dict | None = None) -> Path:
     if not wav_paths:
         raise FinalizeError("tidak ada WAV input")
@@ -180,9 +224,12 @@ def finalize(wav_paths: list[Path], out_stem: str, cfg: dict | None = None) -> P
 
     if cfg is None:
         cfg = config.load()
+    n_channels = len(group_channels(wav_paths))
+    eff_cfg = dict(cfg)
+    eff_cfg["_n_channels"] = n_channels
     if _uses_opus(cfg):
-        return _finalize_opus(wav_paths, out_stem, cfg)
-    return _finalize_flac(wav_paths, out_stem, cfg)
+        return _finalize_opus(wav_paths, out_stem, eff_cfg)
+    return _finalize_flac(wav_paths, out_stem, eff_cfg)
 
 
 def resolve_audio(job: dict) -> Path:

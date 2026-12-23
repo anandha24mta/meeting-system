@@ -7,6 +7,9 @@ mengikuti [Semantic Versioning](https://semver.org/).
 ## [0.4.0] - 2026-12-10
 
 ### Ditambahkan
+- Rekaman tersegmentasi gaya OBS: WAV berputar per `segment_sec` (default 60 dtk)
+  dengan manifest atomik; crash hanya kehilangan segmen aktif dan sesi yatim
+  dipulihkan dari segmennya (finalizer menyambung segmen per kanal)
 - Tagging spend-log LiteLLM: setiap `completion` membawa
   `service:<service_name>` + `env:<llm_env_tag>` (env `LLM_SERVICE_NAME`/
   `LLM_ENV_TAG`, default `meeting-transcriber`/`local`) agar tertelusur seperti gateway cm-ocr

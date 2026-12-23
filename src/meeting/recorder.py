@@ -2,6 +2,7 @@
 Backend di-import lazy; stop-flag file = sinyal stop lintas proses (CLI & tombol)."""
 from __future__ import annotations
 
+import json
 import shutil
 import threading
 import time
@@ -15,6 +16,8 @@ from . import config, paths, session
 SAMPLE_RATE = 16000
 BYTES_PER_HOUR_MONO_16BIT = 115 * 1024 * 1024  # ≈ 32 kB/s
 DEFAULT_FLUSH_INTERVAL_SEC = 5.0
+DEFAULT_SEGMENT_SEC = 60.0
+SEGMENT_INDEX_SUFFIX = "_seg"
 
 
 class RecorderError(RuntimeError):
@@ -59,6 +62,124 @@ class _TimedWriter:
         self.last = time.monotonic()
 
 
+class _SegmentedWriter:
+    """OBS-style segmented WAV: rotate file tiap segmen agar crash hanya
+    kehilangan segmen yang sedang ditulis; segmen selesai terkunci utuh.
+
+    Layout: <base> = <id>_mic — segmen: <id>_mic_000.wav, _001.wav, ...
+    Manifest JSON <id>_mic_segments.json ditulis atomik tiap rotasi."""
+
+    def __init__(self, base: Path, segment_sec: float) -> None:
+        self.base = base
+        self.segment_sec = max(0.05, float(segment_sec))
+        self.segments: list[Path] = []
+        self.index = -1
+        self._handle = None
+        self._seg_start = 0.0
+        self._seg_frames = 0
+        self._writer: _TimedWriter | None = None
+        self.frames = 0
+        self.open_next()
+
+    @property
+    def current(self) -> Path:
+        return self.segments[self.index]
+
+    def open_next(self) -> None:
+        self.index += 1
+        seg = self.base.with_name(f"{self.base.name}_{self.index:03d}.wav")
+        self.segments.append(seg)
+        self._handle = _writer(seg)
+        self._writer = _TimedWriter(self._handle, _flush_interval())
+        self._seg_start = time.monotonic()
+        self._seg_frames = 0
+        self._write_manifest()
+
+    def write(self, data) -> None:
+        view = data
+        limit = max(1, int(round(self.segment_sec * SAMPLE_RATE)))
+        while len(view) > 0:
+            room = limit - self._seg_frames
+            if room <= 0:
+                self._writer.flush()
+                self._handle.close()
+                self.open_next()
+                continue
+            chunk = view[:room]
+            self._writer.write(chunk)
+            self.frames += len(chunk)
+            self._seg_frames += len(chunk)
+            view = view[len(chunk):]
+            if self._seg_frames >= limit:
+                self._writer.flush()
+                self._handle.close()
+                self.open_next()
+
+    def flush(self) -> None:
+        self._writer.flush()
+
+    def close(self) -> None:
+        try:
+            self._writer.flush()
+        except Exception:
+            pass
+        try:
+            self._handle.close()
+        except Exception:
+            pass
+        # Drop only a trailing EMPTY segment created by rotation — never the
+        # sole segment (stop immediately after start must keep its audio).
+        if len(self.segments) > 1 and not _frames_of(self.segments[-1]):
+            tail = self.segments.pop()
+            tail.unlink(missing_ok=True)
+        self._write_manifest()
+
+    def _write_manifest(self) -> None:
+        try:
+            data = {
+                "base": self.base.name,
+                "segment_sec": self.segment_sec,
+                "segments": [p.name for p in self.segments],
+            }
+            mpath = self.base.with_name(f"{self.base.name}_segments.json")
+            tmp = mpath.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            tmp.replace(mpath)
+        except Exception:
+            pass
+
+
+def _segment_sec() -> float:
+    try:
+        return float(config.load().get("segment_sec", DEFAULT_SEGMENT_SEC))
+    except Exception:
+        return DEFAULT_SEGMENT_SEC
+
+
+def _frames_of(wav: Path) -> int:
+    try:
+        return sf.info(wav).frames
+    except Exception:
+        return 0
+
+
+def _total_frames(paths: list[Path]) -> int:
+    return sum(_frames_of(p) for p in paths)
+
+
+def segments_of(base: Path) -> list[Path]:
+    """Ordered non-empty segment files for a base stem (manifest advisory)."""
+    if not base.parent.exists():
+        return []
+    prefix = f"{base.name}_"
+    found = sorted(
+        p for p in base.parent.glob(f"{base.name}_*.wav")
+        if p.name.removeprefix(prefix).removesuffix(".wav").isdigit()
+    )
+    keep = [p for p in found if _frames_of(p) > 0]
+    return keep or found
+
+
 def _flush_interval() -> float:
     try:
         return float(config.load().get("flush_interval_sec", DEFAULT_FLUSH_INTERVAL_SEC))
@@ -76,8 +197,7 @@ def _record_mic(job_id: str, wav: Path, mic_device: str | None) -> float:
         writer.write(indata.copy())
         frames[0] += frame_count
 
-    f = _writer(wav)
-    writer = _TimedWriter(f, _flush_interval())
+    writer = _SegmentedWriter(wav, _segment_sec())
     try:
         with sd.InputStream(
             samplerate=SAMPLE_RATE, channels=1, dtype="float32",
@@ -87,14 +207,10 @@ def _record_mic(job_id: str, wav: Path, mic_device: str | None) -> float:
             while not session.stop_requested():
                 time.sleep(0.2)
     except sd.PortAudioError as e:
-        f.close()
+        writer.close()
         raise _Stop(f"mic device error: {e}") from e
     finally:
-        try:
-            writer.flush()
-        except Exception:
-            pass
-        f.close()
+        writer.close()
     return frames[0] / SAMPLE_RATE
 
 
@@ -106,8 +222,7 @@ def _record_sys(job_id: str, wav: Path) -> float:
     blocksize = 8000
     spk = sc.default_speaker()
     mic = sc.get_microphone(id=str(spk.name), include_loopback=True)
-    f = _writer(wav)
-    writer = _TimedWriter(f, _flush_interval())
+    writer = _SegmentedWriter(wav, _segment_sec())
     n = 0
     try:
         with mic.recorder(samplerate=SAMPLE_RATE, blocksize=blocksize,
@@ -119,11 +234,7 @@ def _record_sys(job_id: str, wav: Path) -> float:
     except Exception as e:  # termasuk device dicabut
         raise _Stop(f"loopback error: {e}") from e
     finally:
-        try:
-            writer.flush()
-        except Exception:
-            pass
-        f.close()
+        writer.close()
     return n / SAMPLE_RATE
 
 
@@ -135,43 +246,43 @@ def record(source: str, job_id: str, mic_device: str | None = None) -> dict:
     lost = False
 
     if source == "mic":
-        wav = tmp / f"{job_id}_mic.wav"
+        base = tmp / f"{job_id}_mic"
         try:
-            dur = _record_mic(job_id, wav, mic_device)
+            dur = _record_mic(job_id, base, mic_device)
         except _Stop as e:
             lost = True
-            dur = _frames_of(wav) / SAMPLE_RATE
+            dur = _total_frames(segments_of(base)) / SAMPLE_RATE
             device = str(e)
         if not lost:
             device = mic_device or "mic default"
-        wavs = [wav]
+        wavs = segments_of(base)
     elif source == "sys":
-        wav = tmp / f"{job_id}_sys.wav"
+        base = tmp / f"{job_id}_sys"
         try:
-            dur = _record_sys(job_id, wav)
+            dur = _record_sys(job_id, base)
         except _Stop as e:
             lost = True
-            dur = _frames_of(wav) / SAMPLE_RATE
+            dur = _total_frames(segments_of(base)) / SAMPLE_RATE
             device = str(e)
         if not lost:
             import sys as _s
             if "soundcard" in _s.modules:
                 device = f"{_s.modules['soundcard'].default_speaker().name} loopback"
-        wavs = [wav]
+        wavs = segments_of(base)
     elif source == "both":
-        wav_m = tmp / f"{job_id}_mic.wav"
-        wav_s = tmp / f"{job_id}_sys.wav"
+        base_m = tmp / f"{job_id}_mic"
+        base_s = tmp / f"{job_id}_sys"
         errs: list[Exception] = []
 
         def run_mic():
             try:
-                _record_mic(job_id, wav_m, mic_device)
+                _record_mic(job_id, base_m, mic_device)
             except Exception as e:  # _Stop, disk-full, import gagal — semua berhenti rapi
                 errs.append(e)
 
         def run_sys():
             try:
-                _record_sys(job_id, wav_s)
+                _record_sys(job_id, base_s)
             except Exception as e:
                 errs.append(e)
 
@@ -186,8 +297,10 @@ def record(source: str, job_id: str, mic_device: str | None = None) -> dict:
             tm.join(timeout=5); ts.join(timeout=5)
         else:
             tm.join(); ts.join()
-        dur = min(_frames_of(wav_m), _frames_of(wav_s)) / SAMPLE_RATE
-        wavs = [wav_m, wav_s]
+        mic_segs = segments_of(base_m)
+        sys_segs = segments_of(base_s)
+        dur = min(_total_frames(mic_segs), _total_frames(sys_segs)) / SAMPLE_RATE
+        wavs = mic_segs + sys_segs
     else:
         raise RecorderError(f"sumber tidak dikenal: {source!r} (mic|sys|both)")
 
@@ -195,13 +308,7 @@ def record(source: str, job_id: str, mic_device: str | None = None) -> dict:
     return {
         "duration_sec": dur,
         "wav_paths": wavs,
+        "segments": wavs,
         "device": device,
         "device_lost": lost,
     }
-
-
-def _frames_of(wav: Path) -> int:
-    try:
-        return sf.info(wav).frames
-    except Exception:
-        return 0

@@ -190,7 +190,7 @@ def test_record_both_worker_crash_sets_device_lost(meeting_home, monkeypatch, fa
 
     meta = recorder.record("both", "2026-08-29_1400")
     assert meta["device_lost"] is True  # kegagalan worker tidak lagi "laundry" jadi sukses
-    assert paths.tmp_dir().joinpath("2026-08-29_1400_sys.wav").exists()  # sys tetap terekam
+    assert paths.tmp_dir().joinpath("2026-08-29_1400_sys_000.wav").exists()  # sys tetap terekam (segmen)
 
 
 def test_record_device_lost_stops_clean(meeting_home, monkeypatch, fake_sd):
