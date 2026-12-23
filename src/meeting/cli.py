@@ -123,21 +123,22 @@ def _confirm(msg: str) -> bool:
 
 
 def _meta_from_disk(job_id: str, source: str) -> dict:
-    """Setelah Ctrl+C: bangun meta dari WAV incremental yang ada di tmp/."""
-    import soundfile as sf
+    """Setelah Ctrl+C: bangun meta dari segmen/WAV yang ada di tmp/.
 
+    Recorder menulis segmen (<id>_mic_000.wav, ...), bukan satu file;
+    segmen disambung urut waktu dan durasi dihitung per sumber."""
     suffixes = {"mic": ["_mic"], "sys": ["_sys"], "both": ["_mic", "_sys"]}.get(source, ["_mic", "_sys"])
-    wavs = []
+    wavs: list[Path] = []
+    sides: list[int] = []
     for suf in suffixes:
-        p = paths.tmp_dir() / f"{job_id}{suf}.wav"
-        if p.exists():
-            wavs.append(p)
-    dur = 0.0
-    for w in wavs:
-        try:
-            dur = max(dur, sf.info(w).frames / 16000)
-        except Exception:
-            pass
+        base = paths.tmp_dir() / f"{job_id}{suf}"
+        segs = recorder.segments_of(base)
+        if not segs and base.with_suffix(".wav").exists():
+            segs = [base.with_suffix(".wav")]
+        if segs:
+            wavs.extend(segs)
+            sides.append(recorder._total_frames(segs))
+    dur = (min(sides) if sides else 0) / recorder.SAMPLE_RATE
     return {"duration_sec": dur, "wav_paths": wavs, "device": "unknown", "device_lost": False}
 
 

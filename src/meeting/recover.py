@@ -117,18 +117,22 @@ def _wav_paths(meta: dict) -> list[Path]:
     out: list[Path] = []
     tmp = paths.tmp_dir()
     jid = str(meta.get("id", ""))
-    for stem in (f"{jid}_mic", f"{jid}_sys"):
-        for p in recorder.segments_of(tmp / stem):
-            if p not in out:
-                out.append(p)
-    for name in (f"{jid}_mic.wav", f"{jid}_sys.wav"):
-        p = tmp / name
-        if p.exists() and p not in out:
-            out.append(p)
+    for suf in ("_mic", "_sys"):
+        # Eksklusif per sumber: segmen menang; legacy lama hanya bila tak ada.
+        segs = recorder.segments_of(tmp / f"{jid}{suf}")
+        if segs:
+            out.extend(segs)
+            continue
+        legacy = tmp / f"{jid}{suf}.wav"
+        if legacy.exists():
+            out.append(legacy)
     for w in meta.get("wav_paths", []) or []:
         p = Path(w)
         p = p if p.is_absolute() else paths.home() / "data" / w
-        if p not in out:
+        # Jangan dobel-hitung file sumber yang sudah tercakup di atas.
+        if p not in out and not (
+            p.name.startswith(f"{jid}_mic") or p.name.startswith(f"{jid}_sys")
+        ):
             out.append(p)
     return out
 

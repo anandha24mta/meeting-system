@@ -41,15 +41,26 @@ def _uses_opus(cfg: dict) -> bool:
     )
 
 
-def _channel_reader(paths: list[Path]):
-    """Reader virtual satu kanal: sambung segmen berurutan tanpa load penuh."""
+def _channel_reader(paths: list[Path], block: int = 1 << 16):
+    """Reader virtual satu kanal: sambung segmen, output blok tetap.
+
+    Sisa blok dibawa antar file (carry-over) agar segmen pendek di tengah
+    tidak menyisipkan silence dan menggeser waktu kanal lain."""
+    carry = None
     for p in paths:
         with sf.SoundFile(str(p), "r") as handle:
             while True:
-                block = handle.read(1 << 16, dtype="float32")
-                if len(block) == 0:
+                data = handle.read(block, dtype="float32")
+                if len(data) == 0:
                     break
-                yield block
+                if data.ndim > 1:
+                    data = data.mean(axis=1)
+                carry = data if carry is None else np.concatenate([carry, data])
+                while len(carry) >= block:
+                    yield carry[:block]
+                    carry = carry[block:]
+    if carry is not None and len(carry):
+        yield carry
 
 
 def _merge_to_temp_wav(wavs: list[Path], out: Path, chunk: int = 1 << 16) -> None:
@@ -127,9 +138,19 @@ def _finalize_flac(wav_paths: list[Path], out_stem: str, cfg: dict) -> Path:
             writer.close()
 
     info = sf.info(out_path)
-    if info.frames == 0 or info.samplerate != 16000 or info.channels != n_channels:
+    expected = max(
+        (sum(sf.info(p).frames for p in group) for group in groups), default=0
+    )
+    if (
+        info.frames == 0 or info.samplerate != 16000
+        or info.channels != n_channels
+        or (expected and info.frames != expected)
+    ):
         out_path.unlink(missing_ok=True)
-        raise FinalizeError(f"FLAC gagal verify: {out_path.name}")
+        raise FinalizeError(
+            f"FLAC gagal verify: {out_path.name} "
+            f"(frames {info.frames} vs sumber {expected}, kanal {info.channels}/{n_channels})"
+        )
 
     for w in wav_paths:
         w.unlink(missing_ok=True)
@@ -174,7 +195,7 @@ def _finalize_opus(wav_paths: list[Path], out_stem: str, cfg: dict) -> Path:
         if (
             not duration or duration <= 0
             or not codecs.decode_ok(out_path)
-            or drift > max(1.0, src_duration * 0.1)
+            or drift > max(1.0, src_duration * 0.02)
         ):
             raise FinalizeError(f"Opus gagal verify: {out_path.name}")
     except Exception as e:
@@ -199,19 +220,24 @@ def group_channels(wav_paths: list[Path]) -> list[list[Path]]:
     Segmen recorder (<id>_mic_000.wav, <id>_mic_001.wav, ...) adalah SATU
     kanal yang disambung urut waktu; file legacy mono non-segmen masing-masing
     satu kanal (mic=sys lama tetap 2 kanal)."""
+    import re
+
     groups: list[list[Path]] = []
     by_stem: dict[str, list[Path]] = {}
     for p in wav_paths:
-        name = p.name
-        if "_seg_" in name or (
-            "_mic_" in name or "_sys_" in name
-        ) and name.rsplit("_", 1)[-1].removesuffix(".wav").isdigit():
-            stem = name.rsplit("_", 1)[0]
+        if re.search(r"_\d+\.wav$", p.name):
+            stem = p.name.rsplit("_", 1)[0]
             by_stem.setdefault(stem, []).append(p)
         else:
             groups.append([p])
-    for stem in by_stem:
-        groups.append(sorted(by_stem[stem]))
+    for stem, items in by_stem.items():
+        items.sort(key=lambda q: int(re.search(r"_(\d+)\.wav$", q.name).group(1)))
+        indices = [int(re.search(r"_(\d+)\.wav$", q.name).group(1)) for q in items]
+        if indices != list(range(indices[0], indices[0] + len(indices))):
+            raise FinalizeError(
+                f"segmen tidak berurutan untuk {stem}: {indices} (ada segmen hilang)"
+            )
+        groups.append(items)
     return groups
 
 

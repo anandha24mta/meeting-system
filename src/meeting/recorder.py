@@ -79,7 +79,20 @@ class _SegmentedWriter:
         self._seg_frames = 0
         self._writer: _TimedWriter | None = None
         self.frames = 0
+        self._closed = False
+        self._purge_stale()
         self.open_next()
+
+    def _purge_stale(self) -> None:
+        """ID job beresolusi menit: segmen job lama dengan base sama tidak boleh
+        ikut tersambung (dan terhapus) oleh job baru."""
+        try:
+            for p in self.base.parent.glob(f"{self.base.name}_*.wav"):
+                p.unlink(missing_ok=True)
+            for p in self.base.parent.glob(f"{self.base.name}_segments.json*"):
+                p.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     @property
     def current(self) -> Path:
@@ -88,8 +101,9 @@ class _SegmentedWriter:
     def open_next(self) -> None:
         self.index += 1
         seg = self.base.with_name(f"{self.base.name}_{self.index:03d}.wav")
+        handle = _writer(seg)
         self.segments.append(seg)
-        self._handle = _writer(seg)
+        self._handle = handle
         self._writer = _TimedWriter(self._handle, _flush_interval())
         self._seg_start = time.monotonic()
         self._seg_frames = 0
@@ -119,6 +133,9 @@ class _SegmentedWriter:
         self._writer.flush()
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         try:
             self._writer.flush()
         except Exception:
@@ -128,10 +145,16 @@ class _SegmentedWriter:
         except Exception:
             pass
         # Drop only a trailing EMPTY segment created by rotation — never the
-        # sole segment (stop immediately after start must keep its audio).
-        if len(self.segments) > 1 and not _frames_of(self.segments[-1]):
-            tail = self.segments.pop()
-            tail.unlink(missing_ok=True)
+        # sole segment, and never a segment that merely failed to stat.
+        tail = self.segments[-1] if len(self.segments) > 1 else None
+        if tail is not None:
+            try:
+                empty = _frames_of(tail) == 0 and tail.stat().st_size <= 1024
+            except OSError:
+                empty = False
+            if empty:
+                self.segments.pop()
+                tail.unlink(missing_ok=True)
         self._write_manifest()
 
     def _write_manifest(self) -> None:
@@ -151,7 +174,12 @@ class _SegmentedWriter:
 
 def _segment_sec() -> float:
     try:
-        return float(config.load().get("segment_sec", DEFAULT_SEGMENT_SEC))
+        import math
+
+        value = float(config.load().get("segment_sec", DEFAULT_SEGMENT_SEC))
+        if not math.isfinite(value) or value < 1.0:
+            return DEFAULT_SEGMENT_SEC
+        return min(value, 3600.0)
     except Exception:
         return DEFAULT_SEGMENT_SEC
 
@@ -167,17 +195,25 @@ def _total_frames(paths: list[Path]) -> int:
     return sum(_frames_of(p) for p in paths)
 
 
+def segment_sort_key(path: Path) -> int:
+    import re
+
+    m = re.search(r"_(\d+)\.wav$", path.name)
+    return int(m.group(1)) if m else -1
+
+
 def segments_of(base: Path) -> list[Path]:
     """Ordered non-empty segment files for a base stem (manifest advisory)."""
     if not base.parent.exists():
         return []
     prefix = f"{base.name}_"
-    found = sorted(
+    found = [
         p for p in base.parent.glob(f"{base.name}_*.wav")
         if p.name.removeprefix(prefix).removesuffix(".wav").isdigit()
-    )
+    ]
+    found.sort(key=segment_sort_key)
     keep = [p for p in found if _frames_of(p) > 0]
-    return keep or found
+    return keep
 
 
 def _flush_interval() -> float:
@@ -192,10 +228,18 @@ def _record_mic(job_id: str, wav: Path, mic_device: str | None) -> float:
     import sounddevice as sd
 
     frames = [0]
+    errors: list[Exception] = []
 
     def callback(indata, frame_count, time_info, status):
-        writer.write(indata.copy())
-        frames[0] += frame_count
+        try:
+            writer.write(indata.copy())
+            frames[0] += frame_count
+        except Exception as e:  # disk penuh dll: jangan mati diam-diam
+            errors.append(e)
+            abort = getattr(sd, "CallbackAbort", None)
+            if abort is not None:
+                raise abort(str(e)) from e
+            raise
 
     writer = _SegmentedWriter(wav, _segment_sec())
     try:
@@ -205,9 +249,10 @@ def _record_mic(job_id: str, wav: Path, mic_device: str | None) -> float:
         ) as stream:
             stream.start()
             while not session.stop_requested():
+                if errors:
+                    raise _Stop(f"mic write error: {errors[0]}")
                 time.sleep(0.2)
     except sd.PortAudioError as e:
-        writer.close()
         raise _Stop(f"mic device error: {e}") from e
     finally:
         writer.close()
@@ -289,17 +334,21 @@ def record(source: str, job_id: str, mic_device: str | None = None) -> dict:
         tm = threading.Thread(target=run_mic)
         ts = threading.Thread(target=run_sys)
         tm.start(); ts.start()
-        while (tm.is_alive() or ts.is_alive()) and not session.stop_requested() and not errs:
-            time.sleep(0.2)
+        try:
+            while (tm.is_alive() or ts.is_alive()) and not session.stop_requested() and not errs:
+                time.sleep(0.2)
+        except KeyboardInterrupt:
+            session.request_stop()
+            tm.join(); ts.join()
+            raise
         if errs:
             lost = True
             session.request_stop()  # satu stream mati → hentikan juga satunya
-            tm.join(timeout=5); ts.join(timeout=5)
-        else:
-            tm.join(); ts.join()
+        tm.join(); ts.join()
         mic_segs = segments_of(base_m)
         sys_segs = segments_of(base_s)
-        dur = min(_total_frames(mic_segs), _total_frames(sys_segs)) / SAMPLE_RATE
+        sides = [n for n in (_total_frames(mic_segs), _total_frames(sys_segs)) if n]
+        dur = min(sides) / SAMPLE_RATE if sides else 0.0
         wavs = mic_segs + sys_segs
     else:
         raise RecorderError(f"sumber tidak dikenal: {source!r} (mic|sys|both)")
