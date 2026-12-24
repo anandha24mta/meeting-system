@@ -44,7 +44,7 @@ def cmd_record(args) -> int:
     # pemulihan sesi yatim dulu (bila ada) — jangan tumpang tindih
     recover.offer_recovery(ui_confirm=_confirm)
 
-    job_id = queuer.new_job_id(args.name)
+    job_id = queuer.new_record_id(args.name)
     if not queuer.is_valid_id(job_id):
         _eprint(f"nama tidak valid: {job_id!r} (hanya huruf/angka/-/_)")
         return 1

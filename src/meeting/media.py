@@ -233,16 +233,11 @@ def merge_wavs_to_temp(wavs: list[Path], out: Path, block: int = 1 << 16) -> Pat
 
 
 def _stream_group(group: list[Path]):
-    """Yield blok tetap dari segmen-segmen satu kanal, urut waktu."""
-    import soundfile as sf
+    """Yield blok tetap dari segmen satu kanal — sisa blok dibawa antar file
+    (tanpa sisipan silence di batas segmen)."""
+    from .finalizer import _channel_reader
 
-    for path in group:
-        with sf.SoundFile(str(path), mode="r") as handle:
-            while True:
-                block = handle.read(1 << 16, dtype="float32")
-                if len(block) == 0:
-                    break
-                yield block
+    yield from _channel_reader(group)
 
 
 def verify_audio(path: Path | str, *, ffmpeg: str | None = None) -> bool:

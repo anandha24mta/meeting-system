@@ -148,7 +148,7 @@ class FloatingButton:
         )
         cfg = config.load()
         source = cfg.get("default_source", "mic")
-        job_id = queuer.new_job_id()
+        job_id = queuer.new_record_id()
         try:
             session.start({
                 "source": source, "id": job_id, "wav_paths": [],

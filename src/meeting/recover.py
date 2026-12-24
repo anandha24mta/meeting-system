@@ -28,7 +28,7 @@ def offer_recovery(ui_confirm) -> dict | None:
         return None
     meta = orphans[0]
     cands = _wav_paths(meta)
-    dur = _frames(cands) / 16000  # hitung SEBELUM finalize — finalize menghapus WAV
+    dur = _frames(cands, str(meta.get("id", ""))) / 16000  # hitung SEBELUM finalize — finalize menghapus WAV
     durasi = indexmd.fmt_duration(dur)
     msg = (
         f"Ditemukan rekaman yatim dari sesi yang tidak selesai (id {meta['id']}, "
@@ -137,19 +137,21 @@ def _wav_paths(meta: dict) -> list[Path]:
     return out
 
 
-def _frames(cands: list[Path]) -> int:
+def _frames(cands: list[Path], job_id: str = "") -> int:
     """Total frame jalur terpanjang per sumber (bukan jumlah semua file).
 
-    Segmen satu sumber dijumlahkan; mic dan sys dibandingkan sebagai max."""
+    Klasifikasi pakai prefix persis `<id>_mic`/`<id>_sys` agar ID yang
+    kebetulan mengandung _mic/_sys tidak dobel dihitung."""
     from . import recorder
 
-    mic = [p for p in cands if "_mic" in p.name]
-    sys_ = [p for p in cands if "_sys" in p.name]
-    other = [p for p in cands if "_mic" not in p.name and "_sys" not in p.name]
+    jid = job_id
+    mic = [p for p in cands if jid and p.name.startswith(f"{jid}_mic")]
+    sys_ = [p for p in cands if jid and p.name.startswith(f"{jid}_sys")]
+    other = [p for p in cands if p not in mic and p not in sys_]
     parts = [
         recorder._total_frames(mic) if mic else 0,
         recorder._total_frames(sys_) if sys_ else 0,
-        recorder._total_frames(other) if other else 0,
+        max((recorder._frames_of(p) for p in other), default=0),
     ]
     return max(parts)
 

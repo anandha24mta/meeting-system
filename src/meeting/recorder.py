@@ -80,19 +80,46 @@ class _SegmentedWriter:
         self._writer: _TimedWriter | None = None
         self.frames = 0
         self._closed = False
+        self.close_error: Exception | None = None
         self._purge_stale()
         self.open_next()
 
     def _purge_stale(self) -> None:
         """ID job beresolusi menit: segmen job lama dengan base sama tidak boleh
-        ikut tersambung (dan terhapus) oleh job baru."""
+        ikut tersambung (dan terhapus) oleh job baru.
+
+        JANGAN unlink — pindahkan ke tmp/discarded/ (tidak pernah hapus). Bila
+        base dipakai job yang masih antre/proses, abort rekam agar audio job
+        itu tidak tertimpa."""
         try:
-            for p in self.base.parent.glob(f"{self.base.name}_*.wav"):
-                p.unlink(missing_ok=True)
-            for p in self.base.parent.glob(f"{self.base.name}_segments.json*"):
-                p.unlink(missing_ok=True)
-        except OSError:
-            pass
+            from . import queuer as _queuer
+
+            job_id = self.base.name.rsplit("_", 1)[0]
+            busy = any(
+                p.stem.split(".")[0] == job_id
+                for sub in ("pending",)
+                for p in paths.queue_dir(sub).glob(f"{job_id}*.json*")
+            )
+        except Exception:
+            busy = False
+        if busy:
+            raise RecorderError(
+                f"job {job_id!r} masih di antrean — segmennya tidak boleh "
+                "ditimpa. Tunggu job selesai atau pakai --name lain."
+            )
+        disc = self.base.parent / "discarded"
+        for pattern in (f"{self.base.name}_*.wav", f"{self.base.name}_segments.json*"):
+            for p in self.base.parent.glob(pattern):
+                try:
+                    disc.mkdir(parents=True, exist_ok=True)
+                    target = disc / p.name
+                    if target.exists():
+                        target = target.with_name(
+                            f"{target.stem}-{int(time.time())}{target.suffix}"
+                        )
+                    shutil.move(str(p), str(target))
+                except OSError:
+                    pass
 
     @property
     def current(self) -> Path:
@@ -136,14 +163,15 @@ class _SegmentedWriter:
         if self._closed:
             return
         self._closed = True
+        close_error: Exception | None = None
         try:
             self._writer.flush()
-        except Exception:
-            pass
+        except Exception as e:
+            close_error = e
         try:
             self._handle.close()
-        except Exception:
-            pass
+        except Exception as e:
+            close_error = close_error or e
         # Drop only a trailing EMPTY segment created by rotation — never the
         # sole segment, and never a segment that merely failed to stat.
         tail = self.segments[-1] if len(self.segments) > 1 else None
@@ -156,6 +184,7 @@ class _SegmentedWriter:
                 self.segments.pop()
                 tail.unlink(missing_ok=True)
         self._write_manifest()
+        self.close_error = close_error
 
     def _write_manifest(self) -> None:
         try:
@@ -193,6 +222,14 @@ def _frames_of(wav: Path) -> int:
 
 def _total_frames(paths: list[Path]) -> int:
     return sum(_frames_of(p) for p in paths)
+
+
+def _join_deadline(*threads, timeout: float = 15.0) -> None:
+    """Join dengan batas waktu: thread macet (device hang) tidak boleh
+    membekukan CLI selamanya."""
+    deadline = time.monotonic() + timeout
+    for t in threads:
+        t.join(timeout=max(0.0, deadline - time.monotonic()))
 
 
 def segment_sort_key(path: Path) -> int:
@@ -256,6 +293,8 @@ def _record_mic(job_id: str, wav: Path, mic_device: str | None) -> float:
         raise _Stop(f"mic device error: {e}") from e
     finally:
         writer.close()
+    if writer.close_error is not None:
+        raise _Stop(f"mic write error saat menutup segmen: {writer.close_error}")
     return frames[0] / SAMPLE_RATE
 
 
@@ -280,6 +319,8 @@ def _record_sys(job_id: str, wav: Path) -> float:
         raise _Stop(f"loopback error: {e}") from e
     finally:
         writer.close()
+    if writer.close_error is not None:
+        raise _Stop(f"loopback write error saat menutup segmen: {writer.close_error}")
     return n / SAMPLE_RATE
 
 
@@ -331,25 +372,28 @@ def record(source: str, job_id: str, mic_device: str | None = None) -> dict:
             except Exception as e:
                 errs.append(e)
 
-        tm = threading.Thread(target=run_mic)
-        ts = threading.Thread(target=run_sys)
+        tm = threading.Thread(target=run_mic, daemon=True)
+        ts = threading.Thread(target=run_sys, daemon=True)
         tm.start(); ts.start()
         try:
             while (tm.is_alive() or ts.is_alive()) and not session.stop_requested() and not errs:
                 time.sleep(0.2)
         except KeyboardInterrupt:
             session.request_stop()
-            tm.join(); ts.join()
+            _join_deadline(tm, ts)
             raise
         if errs:
             lost = True
             session.request_stop()  # satu stream mati → hentikan juga satunya
-        tm.join(); ts.join()
+        _join_deadline(tm, ts)
         mic_segs = segments_of(base_m)
         sys_segs = segments_of(base_s)
         sides = [n for n in (_total_frames(mic_segs), _total_frames(sys_segs)) if n]
         dur = min(sides) / SAMPLE_RATE if sides else 0.0
         wavs = mic_segs + sys_segs
+        if tm.is_alive() or ts.is_alive():
+            lost = True
+            device = f"{device}; stream belum berhenti saat snapshot"
     else:
         raise RecorderError(f"sumber tidak dikenal: {source!r} (mic|sys|both)")
 

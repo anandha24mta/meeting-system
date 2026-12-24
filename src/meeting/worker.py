@@ -190,7 +190,7 @@ def process(job: dict, job_path: Path) -> None:
                     )  # fallback lossless aman
                     job["audio"] = str(out.relative_to(paths.home() / "data"))
                 else:
-                    channels = 2 if len(wavs) > 1 else 1
+                    channels = min(2, max(1, len(finalizer.group_channels(wavs))))
                     job["audio"] = str(out.relative_to(paths.home() / "data"))
                     job["codec"] = "aac"
                     job["container"] = media.container_for(cfg)
