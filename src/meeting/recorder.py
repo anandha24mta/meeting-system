@@ -118,8 +118,9 @@ class _SegmentedWriter:
                             f"{target.stem}-{int(time.time())}{target.suffix}"
                         )
                     shutil.move(str(p), str(target))
-                except OSError:
-                    pass
+                except OSError as e:
+                    # Gagal memindahkan = jangan lanjut (open_next akan menimpa).
+                    raise RecorderError(f"gagal mengamankan segmen lama {p.name}: {e}") from e
 
     @property
     def current(self) -> Path:
@@ -289,12 +290,14 @@ def _record_mic(job_id: str, wav: Path, mic_device: str | None) -> float:
                 if errors:
                     raise _Stop(f"mic write error: {errors[0]}")
                 time.sleep(0.2)
-    except sd.PortAudioError as e:
+    except (sd.PortAudioError, ValueError) as e:  # ValueError: device hilang dr config
         raise _Stop(f"mic device error: {e}") from e
     finally:
         writer.close()
     if writer.close_error is not None:
         raise _Stop(f"mic write error saat menutup segmen: {writer.close_error}")
+    if errors:  # error callback yang sempat lolos sebelum stop flag
+        raise _Stop(f"mic write error: {errors[0]}")
     return frames[0] / SAMPLE_RATE
 
 

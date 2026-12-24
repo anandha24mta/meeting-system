@@ -51,7 +51,7 @@ Hasil: `data/output/<id>/transcript.md` + `transcript.txt` + `meta.json`, `INDEX
 
 ### Keandalan rekam (gaya OBS)
 
-Rekaman ditulis sebagai **segmen WAV berputar** (`<id>_mic_000.wav`, `_001.wav`, …) alih-alih satu file raksasa: segmen yang selesai terkunci utuh di disk, manifest `<id>_mic_segments.json` diperbarui atomik tiap rotasi, dan flush berkala menjaga header tetap valid. Crash/force-quit di tengah hanya kehilangan segmen yang sedang ditulis (maksimal `segment_sec` + `flush_interval_sec`); sesi yatim terdeteksi saat `meeting record`/`button` berikutnya dan ditawarkan pemulihan dari segmen-segmennya — audio tidak pernah hilang diam-diam dan tidak pernah dihapus otomatis.
+Rekaman ditulis sebagai **segmen WAV berputar** (`<id>_mic_000.wav`, `_001.wav`, …) alih-alih satu file raksasa: setiap segmen yang selesai ditutup utuh di disk, dan manifest `<id>_mic_segments.json` diperbarui tiap rotasi. Flush berkala (`flush_interval_sec`) membuat audio yang sudah ditulis bisa dibaca meski proses dibunuh mendadak (kill/force-quit): data tersimpan, hanya frame yang belum di-flush (≤ beberapa detik) yang hilang. **Catatan:** flush bukan `fsync` — pada mati listrik/BSOD, segmen terakhir yang belum ditutup mungkin hilang. Sesi yatim terdeteksi saat `meeting record`/`button` berikutnya dan ditawarkan pemulihan dari segmennya; segmen tidak pernah dihapus diam-diam — yang tersapu saat ID bertabrakan dipindahkan ke `tmp/discarded/`, dan finalisasi memverifikasi durasi output sebelum menghapus sumber. ID rekaman kini unik per detik + suffix acak sehingga rekaman berturut-turut tidak saling menimpa.
 
 ## Format & kualitas audio
 

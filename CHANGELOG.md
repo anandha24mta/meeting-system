@@ -4,12 +4,26 @@ Semua perubahan penting pada proyek ini didokumentasikan di sini. Format
 mengikuti [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), versi
 mengikuti [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-24
+
+### Ditambahkan
+- Rekaman tersegmentasi gaya OBS: WAV berputar per `segment_sec` (default 60 dtk,
+  1–3600). Audio yang sudah di-flush selamat dari kill/force-quit; sesi yatim
+  dipulihkan dari segmennya. ID rekaman unik per detik + suffix acak.
+- Verifikasi durasi sebelum menghapus sumber (AAC 2%, fail-closed bila probe
+  gagal); segmen wajib berurutan dari `_000`.
+
+### Diperbaiki
+- AAC dari segmen: segmen satu sumber disambung sebagai satu kanal (sebelumnya
+  menjadi kanal paralel = audio rusak lalu sumber dihapus)
+- Ctrl+C kini membangun job dari segmen (sebelumnya "tidak ada audio" dan
+  rekaman tidak bisa dipulihkan)
+- Kegagalan rekam apa pun membersihkan session (tanpa prompt pemulihan palsu);
+  error tulis di callback mic dan saat menutup segmen kini terlapor
+
 ## [0.4.0] - 2026-12-10
 
 ### Ditambahkan
-- Rekaman tersegmentasi gaya OBS: WAV berputar per `segment_sec` (default 60 dtk)
-  dengan manifest atomik; crash hanya kehilangan segmen aktif dan sesi yatim
-  dipulihkan dari segmennya (finalizer menyambung segmen per kanal)
 - Tagging spend-log LiteLLM: setiap `completion` membawa
   `service:<service_name>` + `env:<llm_env_tag>` (env `LLM_SERVICE_NAME`/
   `LLM_ENV_TAG`, default `meeting-transcriber`/`local`) agar tertelusur seperti gateway cm-ocr

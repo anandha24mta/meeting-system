@@ -112,7 +112,7 @@ notepad config.json
 | `max_workers` / `max_parallel_chunks` | `4` / `2` | konkurensi (dibatasi CPU/RAM) |
 | `per_job_memory_mb` / `thread_cap` | `256` / `2` | anggaran RAM + cap thread BLAS/ffmpeg |
 | `flush_interval_sec` | `5` | flush WAV saat merekam (detik) |
-| `segment_sec` | `60` | rotasi segmen WAV ala OBS; segmen selesai terkunci, crash hanya kehilangan segmen aktif |
+| `segment_sec` | `60` | rotasi segmen WAV ala OBS (1–3600); audio ter-flush selamat dari kill, mati listrik bisa kehilangan segmen aktif |
 | `gpu_mode` / `analysis_device` | `auto` / `cpu` | deteksi malas; `gpu` hanya RMS audio (CuPy) |
 | `sample_rate` / `channels` | `16000` / `auto` | jalur Opus |
 
@@ -152,8 +152,8 @@ meeting record --name standup
 meeting record --max-workers 2
 ```
 
-- Berhenti dengan **Ctrl+C**. Terminal langsung bebas (<10 detik); finalisasi +
-  transkripsi jalan di background oleh worker terpisah.
+- Berhenti dengan **Ctrl+C**. Terminal langsung bebas (biasanya <2 detik; worst-case ±16 detik bila
+  device hang); finalisasi + transkripsi jalan di background oleh worker terpisah.
 - Anti-dobel: mulai rekam kedua saat sesi aktif ditolak dengan pesan jelas.
 - Crash di tengah sesi: WAV incremental selamat; perintah `record` berikutnya
   menawarkan pemulihan sesi yatim.

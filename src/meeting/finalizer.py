@@ -41,6 +41,16 @@ def _uses_opus(cfg: dict) -> bool:
     )
 
 
+def _unlink_sources_quietly(paths: list[Path]) -> None:
+    """Hapus sumber setelah verify. Kegagalan unlink (file masih dipegang
+    proses rekam di Windows) tidak boleh menggagalkan job yang sudah valid."""
+    for p in paths:
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _channel_reader(paths: list[Path], block: int = 1 << 16):
     """Reader virtual satu kanal: sambung segmen, output blok tetap.
 
@@ -152,8 +162,7 @@ def _finalize_flac(wav_paths: list[Path], out_stem: str, cfg: dict) -> Path:
             f"(frames {info.frames} vs sumber {expected}, kanal {info.channels}/{n_channels})"
         )
 
-    for w in wav_paths:
-        w.unlink(missing_ok=True)
+    _unlink_sources_quietly(wav_paths)
     return out_path
 
 
@@ -209,8 +218,7 @@ def _finalize_opus(wav_paths: list[Path], out_stem: str, cfg: dict) -> Path:
         _note(f"Opus gagal ({reason}) — fallback ke FLAC (ffmpeg opsional)")
         return _finalize_flac(wav_paths, out_stem, cfg)
 
-    for w in wav_paths:
-        w.unlink(missing_ok=True)
+    _unlink_sources_quietly(wav_paths)
     return out_path
 
 
@@ -233,7 +241,7 @@ def group_channels(wav_paths: list[Path]) -> list[list[Path]]:
     for stem, items in by_stem.items():
         items.sort(key=lambda q: int(re.search(r"_(\d+)\.wav$", q.name).group(1)))
         indices = [int(re.search(r"_(\d+)\.wav$", q.name).group(1)) for q in items]
-        if indices != list(range(indices[0], indices[0] + len(indices))):
+        if indices[0] != 0 or indices != list(range(indices[0], indices[0] + len(indices))):
             raise FinalizeError(
                 f"segmen tidak berurutan untuk {stem}: {indices} (ada segmen hilang)"
             )
