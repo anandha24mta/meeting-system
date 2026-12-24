@@ -60,7 +60,7 @@ def test_no_orphan_when_session_active(meeting_home):
     assert recover.find_orphans() == []
 
 
-def test_offer_recovery_confirmed_finalizes_and_enqueues(meeting_home, monkeypatch):
+def test_offer_recovery_confirmed_enqueues_for_worker(meeting_home, monkeypatch):
     from meeting import paths, queuer
     orphan_session(meeting_home)
     monkeypatch.setattr(queuer, "spawn_worker", lambda: None)  # jangan spawn worker nyata (race dgn assert)
@@ -68,8 +68,9 @@ def test_offer_recovery_confirmed_finalizes_and_enqueues(meeting_home, monkeypat
     job = recover.offer_recovery(ui_confirm=lambda msg: True)
     assert job is not None and job["id"] == "2026-08-28_0900"
     assert job["duration_sec"] == pytest.approx(0.3)  # durasi asli, bukan 0 (WAV sudah dihapus finalize)
-    # FLAC final ada, WAV dibersihkan oleh finalizer
-    assert (paths.recordings_dir() / "2026-08-28_0900.m4a").exists()
+    # Finalisasi milik worker: pemulihan tidak menahan user yang mau merekam
+    assert job["needs_finalization"] is True
+    assert (paths.home() / "data" / job["wav"]).exists()
     pend = list(paths.queue_dir("pending").glob("*.json"))
     assert len(pend) == 1
     assert not paths.session_file().exists()
@@ -94,7 +95,7 @@ def test_offer_recovery_no_orphan_returns_none(meeting_home):
 
 def test_recovery_from_empty_wav_paths_globs_tmp(meeting_home, monkeypatch):
     """Sesi yatim PERSIS seperti cmd_record menulisnya (wav_paths: [], PID mati,
-    WAV nyata di tmp/) → recovery harus tetap finalisasi & enqueue (via glob)."""
+    WAV nyata di tmp/) → recovery harus tetap enqueue (via glob)."""
     from meeting import paths, queuer
     wav = orphan_session_as_written(meeting_home)
     monkeypatch.setattr(queuer, "spawn_worker", lambda: None)
@@ -103,10 +104,9 @@ def test_recovery_from_empty_wav_paths_globs_tmp(meeting_home, monkeypatch):
 
     assert job is not None and job["id"] == "2026-08-28_0900"
     assert job["duration_sec"] == pytest.approx(0.3)
-    assert (paths.recordings_dir() / "2026-08-28_0900.m4a").exists()
+    assert job["wav"] == "tmp/2026-08-28_0900_mic.wav" and wav.exists()
     assert len(list(paths.queue_dir("pending").glob("*.json"))) == 1
     assert not paths.session_file().exists()  # tidak wedged — session dibersihkan
-    assert not wav.exists()  # WAV dimakan finalize (FLAC tersimpan)
 
 
 def test_recovery_no_wavs_anywhere_returns_none_no_raise(meeting_home):
@@ -145,18 +145,17 @@ def test_recovery_declined_with_empty_wav_paths_moves_globs(meeting_home):
     assert not paths.session_file().exists()
 
 
-def test_recovery_finalize_failure_discards_and_unlinks(meeting_home, monkeypatch):
-    """Finalize melempar (WAV korup) → tidak raise/wedge: WAV selamat ke
+def test_recovery_enqueue_failure_discards_and_unlinks(meeting_home, monkeypatch):
+    """Enqueue melempar (disk penuh) → tidak raise/wedge: WAV selamat ke
     discarded/ (tidak dihapus), session file dihapus."""
-    from meeting import config, paths
+    from meeting import paths, queuer
 
-    config.update(audio_codec="flac")
     wav = orphan_session_as_written(meeting_home)
 
-    def boom(wavs, out_stem):
-        raise RuntimeError("disk penuh saat FLAC")
+    def boom(job):
+        raise RuntimeError("disk penuh")
 
-    monkeypatch.setattr(recover.finalizer, "finalize", boom)
+    monkeypatch.setattr(queuer, "enqueue", boom)
     job = recover.offer_recovery(ui_confirm=lambda msg: True)
 
     assert job is None

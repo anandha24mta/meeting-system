@@ -120,7 +120,7 @@ def test_record_enqueue_after_stop(meeting_home, fake_record, monkeypatch):
     assert job["id"].endswith("standup")
     assert job["needs_finalization"] is True
     expected_wav = paths.tmp_dir() / f"{job['id']}_mic.wav"
-    assert job["wav"] == str(expected_wav.relative_to(paths.home() / "data"))
+    assert job["wav"] == expected_wav.relative_to(paths.home() / "data").as_posix()
     assert not paths.session_file().exists()  # session dibersihkan
     from meeting import indexmd
     assert indexmd.rows()[0]["status"] == "pending"
@@ -254,7 +254,7 @@ def _fake_ffmpeg_run(video, cmds):
 
 def test_transcribe_mp4_video_passthrough_opt_in(meeting_home, tmp_path, monkeypatch):
     monkeypatch.setattr(cli.queuer, "spawn_worker", lambda: None)
-    config.update(audio_codec="aac", container="auto")
+    config.update(audio_codec="aac", container="mp4")
     cmds = []
     monkeypatch.setattr(cli.shutil, "which", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(cli.subprocess, "run", _fake_ffmpeg_run(True, cmds))
@@ -278,7 +278,7 @@ def test_transcribe_mp4_video_passthrough_opt_in(meeting_home, tmp_path, monkeyp
 
 def test_transcribe_mkv_video_passthrough_opt_in(meeting_home, tmp_path, monkeypatch):
     monkeypatch.setattr(cli.queuer, "spawn_worker", lambda: None)
-    config.update(audio_codec="aac")
+    config.update(audio_codec="aac", container="mkv")
     cmds = []
     monkeypatch.setattr(cli.shutil, "which", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(cli.subprocess, "run", _fake_ffmpeg_run(True, cmds))
@@ -290,6 +290,21 @@ def test_transcribe_mkv_video_passthrough_opt_in(meeting_home, tmp_path, monkeyp
     assert job["audio"].endswith("_passthrough.mkv")
     assert job["container"] == "mkv"
     assert job["video_passthrough"] is True
+
+
+def test_transcribe_video_keeps_only_audio_by_default(meeting_home, tmp_path, monkeypatch):
+    monkeypatch.setattr(cli.queuer, "spawn_worker", lambda: None)
+    cmds = []
+    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(cli.subprocess, "run", _fake_ffmpeg_run(True, cmds))
+    src = tmp_path / "zoom.mp4"
+    src.write_bytes(b"fake")
+
+    assert cli.main(["transcribe", str(src)]) == 0
+    job = json.loads(list(paths.queue_dir("pending").glob("*.json"))[0].read_text())
+    assert job["audio"].endswith("_passthrough.m4a")
+    assert job["video_passthrough"] is False
+    assert not [c for c in cmds if "-c:v" in c]
 
 
 def test_transcribe_audio_only_container_extracts_without_video(meeting_home, tmp_path, monkeypatch):

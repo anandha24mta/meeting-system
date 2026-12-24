@@ -44,11 +44,15 @@ class TranscribeError(RuntimeError):
         self.code = code
 
 
+class SilentAudioError(TranscribeError):
+    """Potongan tanpa suara — wajar di tengah rapat (jeda), bukan kegagalan API."""
+
+
 def _raise_if_silent(chunk_path: Path) -> None:
     from . import transcribe as _tr  # lambat: hindari import siklik modul
 
     if _tr._is_silent(chunk_path):
-        raise TranscribeError(_SILENCE_MSG)
+        raise SilentAudioError(_SILENCE_MSG)
 
 
 SERVICE_NAME = "svc-meeting-transcriber"
@@ -165,9 +169,24 @@ def _is_rate_limited(exc: Exception) -> bool:
 
 
 def _is_spend_cap(exc: Exception) -> bool:
-    """RESOURCE_EXHAUSTED spend-cap bulanan: backoff menit tidak akan pulih."""
+    """Batas biaya bulanan: backoff menit tidak akan pulih.
+
+    RESOURCE_EXHAUSTED saja BUKAN tandanya — Gemini memakai status itu untuk
+    semua 429, termasuk batas per menit yang pulih sendiri."""
     text = str(exc).lower()
-    return "spending cap" in text or "resource_exhausted" in text
+    return "spending cap" in text or "budget has been exceeded" in text
+
+
+def _error_code(exc: Exception) -> int | None:
+    """Kode HTTP dari error SDK; timeout/koneksi putus dianggap 503."""
+    for attr in ("code", "status_code"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, int):
+            return value
+    names = {c.__name__ for c in type(exc).__mro__}
+    if any("Timeout" in n or "ConnectionError" in n or "ConnectError" in n for n in names):
+        return 503
+    return None
 
 
 def _wrap_error(exc: Exception, context: str) -> TranscribeError:
@@ -239,7 +258,9 @@ class DirectGeminiProvider:
             except TranscribeError:
                 raise
             except Exception as e:
-                raise TranscribeError(f"Gemini generate_content gagal: {e}") from e
+                raise TranscribeError(
+                    f"Gemini generate_content gagal: {e}", code=_error_code(e)
+                ) from e
             text = _tr._response_text(resp).strip()
             if not text:
                 raise TranscribeError(
@@ -285,9 +306,12 @@ class LiteLLMProvider:
         if litellm_module is not None:
             self._litellm = litellm_module
         else:
-            import litellm  # malas: ImportError dipropagasi ke factory/dispatch
+            if _gw_ready:
+                self._litellm = None  # gateway memakai SDK openai; import litellm berat
+            else:
+                import litellm  # malas: ImportError dipropagasi ke factory/dispatch
 
-            self._litellm = litellm
+                self._litellm = litellm
 
     def _extra_kwargs(self) -> dict:
         extra: dict = {}
@@ -304,12 +328,13 @@ class LiteLLMProvider:
             return self._gateway_seam  # test seam (FakeGatewayClient)
         import openai
 
-        return openai.OpenAI(
+        self._gateway_seam = openai.OpenAI(
             base_url=self.api_base,
             api_key=self.gateway_key or self.api_key,
             max_retries=0,
             timeout=300,
         )
+        return self._gateway_seam
 
     def _bare_model(self) -> str:
         return str(self.model).removeprefix("gemini/")
@@ -356,7 +381,7 @@ class LiteLLMProvider:
             pieces.append(out)
         return pieces or [chunk_path]
 
-    def _direct_chunk(self, chunk_path: Path) -> str:
+    def _direct_chunk(self, chunk_path: Path, cause: Exception | None = None) -> str:
         """Fallback google-genai untuk chunk ini (aman: belum ada generation
         yang tertagih bila kegagalan terjadi sebelum completion sukses)."""
         from . import transcribe as _tr
@@ -365,6 +390,10 @@ class LiteLLMProvider:
             "liteLLM gagal untuk chunk ini; fallback ke direct (google-genai).",
             file=sys.stderr,
         )
+        # Error pertama ikut dilaporkan: kegagalan fallback (sering hanya "API key
+        # tidak ada") menutupi penyebab sebenarnya di gateway.
+        origin = f" (awalnya: {type(cause).__name__}: {cause})" if cause else ""
+        cause_code = _error_code(cause) if cause else None
         try:
             return DirectGeminiProvider(
                 model=self._bare_model(), client=_tr._make_client()
@@ -372,10 +401,13 @@ class LiteLLMProvider:
         except TranscribeError as e:
             # Dibungkus agar tidak terdeteksi fatal worker: fallback gagal =
             # job ini saja yang gagal (bisa di-retry), bukan config global mati.
-            raise TranscribeError(f"fallback direct gagal: {e}") from e
+            raise TranscribeError(
+                f"fallback direct gagal: {e}{origin}", code=cause_code or e.code
+            ) from e
         except Exception as e:
             raise TranscribeError(
-                f"fallback direct gagal: {type(e).__name__}: {e}"
+                f"fallback direct gagal: {type(e).__name__}: {e}{origin}",
+                code=cause_code or _error_code(e),
             ) from e
 
     def transcribe_chunk(self, chunk_path: Path) -> str:
@@ -493,7 +525,7 @@ class LiteLLMProvider:
                 raise _wrap_error(e, "liteLLM gagal") from e
             # Kegagalan pra-generasi (auth/404/network) aman di-fallback:
             # completion belum sukses tertagih. Jangan fallback setelah sukses.
-            return self._direct_chunk(chunk_path)
+            return self._direct_chunk(chunk_path, cause=e)
 
 
 def resolve_whisperx_device(pref: str = "auto", torch_module=None) -> tuple[str, str]:

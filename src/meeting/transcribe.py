@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 import subprocess
@@ -11,7 +12,15 @@ import time
 from pathlib import Path
 
 from . import codecs, config, hwaccel, indexmd, media, paths
-from .providers import DirectGeminiProvider, TranscribeError, WhisperXProvider, get_provider  # re-export utk worker/test
+from .providers import (  # re-export utk worker/test
+    DirectGeminiProvider,
+    SilentAudioError,
+    TranscribeError,
+    WhisperXProvider,
+    _SILENCE_MSG,
+    _normalize_timestamps,
+    get_provider,
+)
 
 _AUDIO_MIME = dict(media.AUDIO_MIME)
 _AUDIO_MIME.setdefault(".opus", "audio/ogg")
@@ -289,16 +298,103 @@ def _rms(audio_path: Path) -> float:
     return _cpu_rms(audio_path)
 
 
-def _is_silent(audio_path: Path) -> bool:
-    """True bila audio (yg soundfile bisa baca) nyaris hening total sepanjang
-    durasinya. File yg soundfile tak bisa baca (mp4/mp3 mentah dll) tidak dicek —
-    lolos ke Gemini seperti biasa (lihat SILENCE_RMS_THRESHOLD)."""
-    if audio_path.suffix.lower() not in _SOUNDFILE_EXTS:
-        return False
+def _iter_decoded_blocks(audio_path: Path):
+    """Blok 0,5 dtk dari format yang tak dibaca soundfile (m4a/mp4/mp3), via ffmpeg."""
+    import numpy as np
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return
+    proc = subprocess.Popen(
+        [ffmpeg, "-v", "error", "-nostdin", "-i", str(audio_path), "-map", "0:a:0", "-vn",
+         "-ac", "1", "-ar", "8000", "-threads", str(codecs.CPU_THREADS), "-f", "s16le", "-"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+    )
     try:
-        return _rms(audio_path) < SILENCE_RMS_THRESHOLD
+        while True:
+            raw = proc.stdout.read(8000)
+            if len(raw) < 2:
+                return
+            yield np.frombuffer(raw[: len(raw) // 2 * 2], dtype="<i2").astype("float32") / 32768
+    finally:
+        proc.kill()
+        proc.stdout.close()
+        proc.wait()
+
+
+def _is_silent(audio_path: Path) -> bool:
+    """True bila tidak ada satu blok pun yang bersuara. File yang tidak bisa
+    didekode dianggap bersuara (lolos ke Gemini, lihat SILENCE_RMS_THRESHOLD).
+
+    Dinilai per blok, bukan rata-rata: satu kalimat dalam 15 menit jeda tetap
+    terhitung bersuara, dan pemeriksaan berhenti di blok bersuara pertama."""
+    import numpy as np
+
+    native = audio_path.suffix.lower() in _SOUNDFILE_EXTS
+    try:
+        if native and _should_use_gpu(audio_path):
+            return _rms(audio_path) < SILENCE_RMS_THRESHOLD
+        blocks = (_iter_audio_blocks if native else _iter_decoded_blocks)(audio_path)
+        seen = False
+        try:
+            for block in blocks:
+                seen = True
+                if block.ndim > 1:
+                    block = block.mean(axis=1)
+                if float(np.sqrt(np.mean(np.square(block)))) >= SILENCE_RMS_THRESHOLD:
+                    return False
+        finally:
+            blocks.close()
+        return seen
     except Exception:
         return False
+
+
+SILENT_PART_TEXT = "[tidak ada suara pada bagian ini]"
+_TS_RE = re.compile(r"\[(\d{1,3}):(\d{2})\]")
+# Transkrip yang berhenti sejauh ini sebelum audio habis kemungkinan terpotong.
+COVERAGE_GAP_SEC = 180.0
+
+
+def _part_cache(job_id: str) -> Path:
+    return paths.tmp_dir() / f"{job_id}_parts"
+
+
+def _transcribe_part(provider, chunk_path: Path, cached: Path | None, key: str) -> str:
+    """Satu bagian; hasil disimpan agar retry tidak membayar ulang bagian yang jadi."""
+    if cached is not None:
+        try:
+            saved = json.loads(cached.read_text(encoding="utf-8"))
+            if saved["key"] == key:
+                return saved["text"]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    try:
+        text = provider.transcribe_chunk(chunk_path)
+    except SilentAudioError:
+        if cached is None:
+            raise
+        text = SILENT_PART_TEXT  # jeda panjang di tengah rapat bukan kegagalan
+    if cached is not None:
+        try:
+            cached.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cached.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"key": key, "text": text}, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(cached)
+        except OSError:
+            pass
+    return text
+
+
+def _coverage_warning(text: str, end: float | None) -> str | None:
+    """Peringatan bila timestamp terakhir jauh sebelum akhir audio."""
+    stamps = [int(m) * 60 + int(s) for m, s in _TS_RE.findall(text)]
+    if not stamps or end is None or end - max(stamps) <= COVERAGE_GAP_SEC:
+        return None
+    return (
+        f"transkrip berhenti di {indexmd.fmt_duration(max(stamps))} padahal audio "
+        f"sampai {indexmd.fmt_duration(end)} — mungkin terpotong"
+    )
 
 
 def _transcribe_chunk(client, model: str, chunk_path: Path) -> str:
@@ -354,12 +450,19 @@ def transcribe_audio(audio_path: Path, job: dict, client=None) -> dict:
     chunks = _prepare_chunks(audio_path, job["id"])
     is_split = len(chunks) > 1
     parts: list[str] = []
+    warnings: list[str] = []
+    total = _probe_duration(audio_path)
+    cache = _part_cache(job["id"])
+    model_key = f"{provider_label}|{getattr(provider, 'model', '')}|{len(chunks)}|{total}"
     workers = max(1, min(len(chunks), int(cfg.get("max_parallel_chunks", 2))))
     try:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [
-                pool.submit(provider.transcribe_chunk, chunk_path)
-                for chunk_path, _offset in chunks
+                pool.submit(
+                    _transcribe_part, provider, chunk_path,
+                    cache / f"{i}.json" if is_split else None, f"{model_key}|{offset:.3f}",
+                )
+                for i, (chunk_path, offset) in enumerate(chunks)
             ]
             try:
                 texts = [future.result() for future in futures]
@@ -367,7 +470,16 @@ def transcribe_audio(audio_path: Path, job: dict, client=None) -> dict:
                 for future in futures:
                     future.cancel()
                 raise
+        if is_split and all(t == SILENT_PART_TEXT for t in texts):
+            raise SilentAudioError(_SILENCE_MSG)
         for i, ((_chunk_path, offset), chunk_text) in enumerate(zip(chunks, texts)):
+            if is_split:
+                # waktu dari awal rapat, bukan dari awal potongan
+                chunk_text = _normalize_timestamps(chunk_text, offset)
+            end = chunks[i + 1][1] if i + 1 < len(chunks) else total
+            warning = _coverage_warning(chunk_text, end)
+            if warning:
+                warnings.append(warning)
             if is_split:
                 parts.append(f"--- Bagian {i + 1} (mulai ≈ {_idx.fmt_duration(offset)}) ---\n\n{chunk_text}")
             else:
@@ -392,7 +504,8 @@ def transcribe_audio(audio_path: Path, job: dict, client=None) -> dict:
         "litellm_model": cfg.get("litellm_model") if provider_label == "litellm" else None,
         "status": "done",
         "transcribed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "audio": job.get("audio"),
+        "audio": job.get("original_path") or job.get("audio"),
+        "warnings": warnings,
         "codec": job.get("codec") or media.guess_codec(audio_path),
         "container": job.get("container") or audio_path.suffix.lower().lstrip("."),
         "bitrate": job.get("bitrate"),
@@ -406,11 +519,14 @@ def transcribe_audio(audio_path: Path, job: dict, client=None) -> dict:
         f"- Durasi: {durasi}\n"
         f"- Device: {job.get('device') or '-'}\n"
         f"- Sumber: {job.get('source')}\n"
-        f"- Model: {job['model']}\n- Provider: {provider_label}\n\n---\n\n"
+        f"- Model: {job['model']}\n- Provider: {provider_label}\n"
+        + "".join(f"- Peringatan: {w}\n" for w in warnings)
+        + "\n---\n\n"
     )
     (outdir / "transcript.md").write_text(header + text + "\n", encoding="utf-8")
     (outdir / "transcript.txt").write_text(text + "\n", encoding="utf-8")
     (outdir / "meta.json").write_text(
         json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8"
     )
+    shutil.rmtree(cache, ignore_errors=True)
     return meta

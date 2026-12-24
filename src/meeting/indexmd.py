@@ -1,6 +1,7 @@
 """INDEX.md: tabel seluruh meeting. Satu baris per id; upsert per transisi status."""
 from __future__ import annotations
 
+import os
 import re
 
 from . import lock, paths
@@ -19,10 +20,21 @@ def upsert(row: dict) -> None:
         _upsert_unlocked(row)
 
 
+def _write(path, text: str) -> None:
+    """Atomik; bila INDEX.md sedang dibuka aplikasi lain (Windows), tulis langsung."""
+    tmp = path.with_suffix(".md.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    try:
+        os.replace(tmp, path)
+    except PermissionError:
+        path.write_text(text, encoding="utf-8")
+        tmp.unlink(missing_ok=True)
+
+
 def _upsert_unlocked(row: dict) -> None:
     path = paths.index_file()
     if not path.exists():
-        path.write_text(_HEADER + _row_line(row) + "\n", encoding="utf-8")
+        _write(path, _HEADER + _row_line(row) + "\n")
         return
 
     lines = path.read_text(encoding="utf-8").splitlines()
@@ -49,7 +61,7 @@ def _upsert_unlocked(row: dict) -> None:
         else:
             out.append(_HEADER)
             out.append(_row_line(row))
-    path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    _write(path, "\n".join(out) + "\n")
 
 
 def rows() -> list[dict]:

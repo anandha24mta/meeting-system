@@ -4,6 +4,43 @@ Semua perubahan penting pada proyek ini didokumentasikan di sini. Format
 mengikuti [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), versi
 mengikuti [Semantic Versioning](https://semver.org/).
 
+## [0.6.0] - 2026-12-24
+
+### Ditambahkan
+- `meeting stop` — hentikan rekaman yang berjalan di terminal lain atau tombol
+- Device yang macet atau dicabut dibuka ulang otomatis (dicoba sampai 10 menit);
+  jeda diisi hening agar waktu tetap benar. Mic pilihan yang hilang diganti mic default
+- Loopback mengikuti speaker default saat headset dicolok di tengah rapat
+- Peringatan saat merekam: mic tanpa suara 20 detik pertama, stream terputus, disk
+  hampir penuh (rekaman dihentikan selagi masih bisa disimpan). Tombol menjadi oranye;
+  pesannya ada di menu klik-kanan
+- Windows tidak tidur otomatis selama merekam
+- Peringatan di `transcript.md`/`meta.json` bila transkrip berhenti >3 menit sebelum
+  audio habis
+
+### Diubah
+- `--both`: satu stream mati tidak lagi menghentikan yang lain; kedua kanal memakai
+  jam yang sama (sebelumnya selisih awal ±0,6 detik); durasi = kanal terpanjang
+- Timestamp rapat panjang dihitung dari awal rapat, bukan dari awal tiap bagian
+- `transcribe` video hanya mengambil audionya (disalin tanpa encode bila sudah AAC
+  ringkas). Isi `container` dengan `mp4`/`mkv` untuk tetap menyalin video
+- Salinan sementara di `data/tmp/` dihapus setelah transkrip jadi
+- Retry hanya mengulang bagian yang gagal; error server (5xx, timeout) ikut di-retry
+- Pemulihan sesi yatim tidak lagi menunggu encode; dikerjakan worker
+
+### Diperbaiki
+- Rekaman gagal permanen ("WAV hilang") bila API key salah atau worker mati setelah
+  finalisasi, padahal audionya selamat
+- Pemeriksaan hening tidak berlaku untuk `.m4a` (format default), sehingga mic mati
+  bisa menghasilkan transkrip karangan; bagian hening di tengah rapat tidak lagi
+  menggagalkan seluruh job
+- Semua 429 Gemini dianggap batas biaya bulanan dan tidak pernah di-retry
+- Satu file job rusak menahan seluruh antrean; dua worker berebut job membuat salah
+  satunya crash; worker mati masih dihitung aktif selama 15 menit
+- Jendela konsol ffmpeg muncul saat worker berjalan di Windows
+- PID yang dipakai ulang Windows membuat sesi lama tampak masih merekam
+- Error gateway tertutup oleh error fallback ("API key tidak ditemukan")
+
 ## [0.5.0] - 2026-12-24
 
 ### Ditambahkan

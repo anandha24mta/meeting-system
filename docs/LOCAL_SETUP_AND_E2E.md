@@ -152,7 +152,7 @@ meeting record --name standup
 meeting record --max-workers 2
 ```
 
-- Berhenti dengan **Ctrl+C**. Terminal langsung bebas (biasanya <2 detik; worst-case ±16 detik bila
+- Berhenti dengan **Ctrl+C**, atau `meeting stop` dari terminal lain. Terminal langsung bebas (biasanya <2 detik; worst-case ±16 detik bila
   device hang); finalisasi + transkripsi jalan di background oleh worker terpisah.
 - Anti-dobel: mulai rekam kedua saat sesi aktif ditolak dengan pesan jelas.
 - Crash di tengah sesi: WAV incremental selamat; perintah `record` berikutnya
@@ -173,22 +173,18 @@ meeting list
 meeting retry               # job failed -> antrean lagi
 ```
 
-Video besar — disarankan salin audionya dulu (tanpa decode/encode ulang,
-628 MB → puluhan MB, jauh lebih ringan di-upload):
-
-```powershell
-ffmpeg -i "input.mp4" -map 0:a:0 -vn -c:a copy "input.m4a"
-meeting transcribe "input.m4a"
-```
+Video besar bisa langsung diberikan: hanya audionya yang diambil, dan salinan
+sementaranya dihapus setelah transkrip jadi.
 
 Perilaku otomatis di dalam worker:
 
 - Meeting >20 menit dipecah ±15 menit, dipotong `{ -c:a copy }` untuk format
   lossy (tanpa decode/encode ulang), ditranskrip paralel (default 2), digabung
-  berurutan dengan penanda `--- Bagian N (mulai ≈ ...) ---`.
+  berurutan dengan penanda `--- Bagian N (mulai ≈ ...) ---`; timestamp dihitung dari awal rapat.
 - Audio nyaris hening total ditolak sebelum upload (Gemini terbukti
   mengarang transkrip dari keheningan).
-- 429/quota: backoff 60 dtk lalu 5 menit (maks 2 retry) khusus error rate-limit.
+- 429, 5xx, timeout: backoff 60 dtk lalu 5 menit (maks 2 retry); bagian yang sudah
+  jadi tidak diulang. Batas biaya bulanan langsung gagal tanpa retry.
 - Hasil: `data/output/<id>/transcript.md` (+ `.txt`, `meta.json`), baris
   `INDEX.md` per transisi status. Audio final **tidak pernah** dihapus otomatis.
 

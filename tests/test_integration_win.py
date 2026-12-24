@@ -114,7 +114,7 @@ def test_record_m4a_accepted_by_gemini(meeting_home, monkeypatch):
     assert not failed, f"job failed: {[f.name for f in failed]}"
     job = json.loads(done[0].read_text(encoding="utf-8"))
     assert job["audio"].endswith(".m4a")
-    assert Path(job["audio"]).exists()
+    assert (paths.home() / "data" / job["audio"]).exists()
     outdir = paths.output_dir() / job["id"]
     meta = json.loads((outdir / "meta.json").read_text(encoding="utf-8"))
     assert meta["codec"] == "aac"
@@ -130,7 +130,7 @@ def test_mp4_video_passthrough_byte_identical(meeting_home, tmp_path, monkeypatc
 
     _seed_api_key(meeting_home)
     paths.ensure_dirs()
-    config.update(audio_codec="aac", container="auto")
+    config.update(audio_codec="aac", container="mp4")
     monkeypatch.setattr(cli.queuer, "spawn_worker", lambda: None)
     ffmpeg = shutil.which("ffmpeg")
     src = tmp_path / "vfr.mp4"
