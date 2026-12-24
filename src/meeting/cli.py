@@ -11,9 +11,9 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import codecs, config, devices, indexmd, media, paths, queuer, recorder, recover, session
+from . import codecs, config, devices, indexmd, media, paths, queuer, recorder, recover, session, submit
 
-SUPPORTED_AUDIO = {".mp4", ".mp3", ".m4a", ".flac", ".wav", ".webm", ".ogg"}
+SUPPORTED_AUDIO = {".mp4", ".mp3", ".m4a", ".flac", ".wav", ".webm", ".ogg", ".opus"}
 
 
 def _eprint(msg: str) -> None:
@@ -64,15 +64,13 @@ def cmd_record(args) -> int:
         _eprint(str(e))
         return 1
 
+    started_at = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
     print(f"Merekam ({source}) … Ctrl+C untuk stop. Job: {job_id}")
     try:
         meta = recorder.record(source, job_id, mic_device=cfg.get("mic_device"))
     except KeyboardInterrupt:
-        # Ctrl+C: set stop-flag lalu TUNGGU thread recorder berhenti sebelum
-        # finish() menghapus flag — tanpa ini, thread --both (poll 0.2-0.5 s)
-        # tidak sempat melihat flag dan merekam selamanya (terminal tak bebas).
+        # record() sudah menghentikan & menunggu thread stream sebelum meneruskan Ctrl+C.
         session.request_stop()
-        time.sleep(1.0)  # beri waktu loop poll kedua stream melihat flag & close WAV
         meta = _meta_from_disk(job_id, source)
 
     except Exception as e:
@@ -93,38 +91,28 @@ def cmd_record(args) -> int:
             f"rekaman mungkin tidak lengkap ({meta.get('device')})"
         )
 
-    wav_rel = [str(w.relative_to(paths.home() / "data")) for w in meta["wav_paths"]]
-    session.finish()
-    durasi = meta["duration_sec"]
-    job = {
-        "id": job_id,
-        "created_at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
-        "source": source,
-        "audio": f"recordings/{job_id}.flac",  # target; worker isi setelah finalisasi
-        "wav": wav_rel[0] if len(wav_rel) == 1 else wav_rel,
-        "original_path": None,
-        "needs_finalization": True,
-        "duration_sec": durasi,
-        "device": meta["device"],
-        "model": cfg["model"],
-        "status": "pending",
-    }
-    queuer.enqueue(job)
-    # enqueue bisa men-suffix id saat tabrakan menit-yang-sama — pakai id final
-    # (job["id"] sudah di-update enqueue) utk INDEX & pesan agar tidak ada baris hantu
-    indexmd.upsert(
-        {
-            "id": job["id"],
-            "tanggal": job["created_at"].replace("T", " "),
-            "durasi": indexmd.fmt_duration(durasi),
-            "status": "pending",
-            "path": f"data/output/{job['id']}/transcript.md",
-        }
-    )
-    queuer.spawn_worker()
-    print(f"Selesai merekam ({indexmd.fmt_duration(durasi)}). Job antrean: {job['id']}")
-    print(f"Terminal bebas — transkripsi jalan di background. Lihat: meeting status")
+    job = submit.submit_recording(job_id, source, meta, started_at)
+    print(f"Selesai merekam ({indexmd.fmt_duration(meta['duration_sec'])}). Job antrean: {job['id']}")
+    print("Terminal bebas — transkripsi jalan di background. Lihat: meeting status")
     return 0
+
+
+def cmd_stop(args) -> int:
+    """Hentikan rekaman yang berjalan di proses lain (terminal lain / tombol)."""
+    act = session.active()
+    if not act:
+        print("tidak ada rekaman yang berjalan")
+        return 0
+    session.request_stop()
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        now = session.active()
+        if not now or now.get("id") != act.get("id"):
+            print(f"rekaman dihentikan: {act.get('id')}")
+            return 0
+        time.sleep(0.2)
+    _eprint("rekaman belum berhenti setelah 30 detik — cek jendela perekamnya")
+    return 1
 
 
 def _confirm(msg: str) -> bool:
@@ -151,12 +139,14 @@ def _meta_from_disk(job_id: str, source: str) -> dict:
         if segs:
             wavs.extend(segs)
             sides.append(recorder._total_frames(segs))
-    dur = (min(sides) if sides else 0) / recorder.SAMPLE_RATE
+    dur = (max(sides) if sides else 0) / recorder.SAMPLE_RATE
     return {"duration_sec": dur, "wav_paths": wavs, "device": "unknown", "device_lost": False}
 
 
 def _aac_passthrough(src: Path, job_id: str, ext: str, cfg: dict) -> tuple[str, dict]:
-    """Opt-in AAC: remux dgn video copy (VFR utuh) atau ekstrak audio saja."""
+    """Ambil audionya saja (default) — transkripsi tidak memakai gambar, dan video
+    satu jam berukuran ratusan MB. Video hanya ikut disalin (VFR utuh) bila
+    `container` di config diisi mp4/mkv secara eksplisit."""
     if not (media.wants_aac(cfg) and ext in media.VIDEO_SOURCE_EXTS):
         return "", {}
     ffmpeg = _ffmpeg_preflight(False)
@@ -166,10 +156,18 @@ def _aac_passthrough(src: Path, job_id: str, ext: str, cfg: dict) -> tuple[str, 
     has_video = media.probe_video(
         src, ffprobe=shutil.which("ffprobe"), run=subprocess.run
     )
+    if has_video and str(cfg.get("container", "auto")).lower() == "auto":
+        container = "m4a"
     copy_video = has_video and container != "m4a"
     paths.ensure_dirs()
     out = paths.tmp_dir() / f"{job_id}_passthrough.{container}"
-    argv = media.passthrough_argv(src, out, video=copy_video)
+    copied = None if copy_video else media.copyable_aac_bitrate(
+        src, ffprobe=shutil.which("ffprobe"), run=subprocess.run
+    )
+    if copied:
+        argv = ["-y", "-i", str(src), "-map", "0:a:0", "-vn", "-c:a", "copy", str(out)]
+    else:
+        argv = media.passthrough_argv(src, out, video=copy_video)
     rc = subprocess.run([ffmpeg, *argv], capture_output=True)
     if rc.returncode != 0 or not out.exists():
         out.unlink(missing_ok=True)
@@ -177,7 +175,7 @@ def _aac_passthrough(src: Path, job_id: str, ext: str, cfg: dict) -> tuple[str, 
     return str(out.resolve()), {
         "codec": "aac",
         "container": container,
-        "bitrate": media.aac_bitrate(1),
+        "bitrate": copied or media.aac_bitrate(1),
         "vbr": True,
         "vfr": copy_video,
         "video_passthrough": copy_video,
@@ -194,7 +192,7 @@ def cmd_transcribe(args) -> int:
     ext = src.suffix.lower()
     cfg = config.load()
     stem = re.sub(r"[^A-Za-z0-9_-]", "_", Path(src).stem)[:40]
-    job_id = queuer.new_job_id(stem or None)
+    job_id = queuer.new_record_id(stem or None)
     if not queuer.is_valid_id(job_id):
         _eprint(f"nama file tidak bisa dijadikan id job: {job_id!r}")
         return 1
@@ -242,16 +240,7 @@ def cmd_transcribe(args) -> int:
         **media_meta,
     }
     queuer.enqueue(job)
-    # id final bisa ber-suffix (tabrakan menit-yang-sama) — pakai job["id"]
-    indexmd.upsert(
-        {
-            "id": job["id"],
-            "tanggal": job["created_at"].replace("T", " "),
-            "durasi": "-",
-            "status": "pending",
-            "path": f"data/output/{job['id']}/transcript.md",
-        }
-    )
+    submit.add_index_row(job)
     queuer.spawn_worker()
     print(f"Job dibuat: {job['id']} — meeting status untuk progres")
     return 0
@@ -286,7 +275,8 @@ def _status_lines() -> list[str]:
         owner = Path(str(proc) + ".owner")
         if owner.exists():
             try:
-                started = float(json.loads(owner.read_text(encoding="utf-8"))["ts"])
+                info = json.loads(owner.read_text(encoding="utf-8"))
+                started = float(info.get("started") or info["ts"])
             except Exception:
                 pass
         elapsed = max(0.0, _time.time() - started)
@@ -334,7 +324,11 @@ def cmd_retry(args) -> int:
     paths.ensure_dirs()
     moved = 0
     for f in paths.queue_dir("failed").glob("*.json"):
-        job = json.loads(f.read_text(encoding="utf-8"))
+        try:
+            job = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            _eprint(f"dilewati, file job tidak terbaca: {f.name} ({e})")
+            continue
         job["status"] = "pending"
         job.pop("error", None)
         job.pop("finished_at", None)
@@ -387,6 +381,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="maks worker paralel saat antrean penuh (default: 4, atau config)",
     )
     pr.set_defaults(func=cmd_record)
+
+    pst = sub.add_parser("stop", help="hentikan rekaman yang berjalan di terminal lain / tombol")
+    pst.set_defaults(func=cmd_stop)
 
     pt = sub.add_parser("transcribe", help="transkrip file yang sudah ada")
     pt.add_argument("file")

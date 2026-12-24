@@ -43,19 +43,61 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+def _proc_started(pid: int) -> str | None:
+    """Waktu mulai proses — pembeda bila Windows memakai ulang PID yang sama."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        h = kernel32.OpenProcess(0x1000, False, pid)
+        if not h:
+            return None
+        try:
+            t = [wintypes.FILETIME() for _ in range(4)]
+            if not kernel32.GetProcessTimes(h, *(ctypes.byref(x) for x in t)):
+                return None
+            return str((t[0].dwHighDateTime << 32) | t[0].dwLowDateTime)
+        finally:
+            kernel32.CloseHandle(h)
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
+            return f.read().rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def process_alive(data: dict) -> bool:
+    """True bila proses pemilik `data` (pid + pid_started) masih yang sama."""
+    try:
+        pid = int(data.get("pid", 0))
+    except (TypeError, ValueError):
+        return False
+    if not _pid_alive(pid):
+        return False
+    recorded = data.get("pid_started")
+    return not recorded or _proc_started(pid) in (None, recorded)
+
+
+def process_identity() -> dict:
+    pid = os.getpid()
+    return {"pid": pid, "pid_started": _proc_started(pid)}
+
+
 def _read() -> dict | None:
     p = paths.session_file()
     if not p.exists():
         return None
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
         return None
+    return data if isinstance(data, dict) else None
 
 
 def active() -> dict | None:
     data = _read()
-    if data and _pid_alive(int(data.get("pid", 0))):
+    if data and process_alive(data):
         return data
     return None
 
@@ -63,7 +105,7 @@ def active() -> dict | None:
 def orphaned() -> dict | None:
     """Sesi yatim: file ada, PID mati."""
     data = _read()
-    if data and not _pid_alive(int(data.get("pid", 0))):
+    if data and not process_alive(data):
         return data
     return None
 
@@ -77,7 +119,7 @@ def start(meta: dict) -> None:
             f"/ klik tombol stop."
         )
     data = dict(meta)
-    data["pid"] = os.getpid()
+    data.update(process_identity())
     data["started_at"] = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
     p = paths.session_file()
     p.parent.mkdir(parents=True, exist_ok=True)

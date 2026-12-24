@@ -11,7 +11,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import paths, resources
+from . import paths, resources, session
 
 _ID_RE = re.compile(r"^[A-Za-z0-9_\-]+$")
 _OWNER_STALE_SEC = 900.0
@@ -21,22 +21,31 @@ def is_valid_id(s: str) -> bool:
     return bool(s) and bool(_ID_RE.match(s))
 
 
+def job_exists(job_id: str) -> bool:
+    """ID sudah dipakai job mana pun — antre, diproses, selesai, atau gagal."""
+    return (
+        (paths.queue_dir("pending") / f"{job_id}.json.processing").exists()
+        or any((paths.queue_dir(s) / f"{job_id}.json").exists()
+               for s in ("pending", "done", "failed"))
+    )
+
+
 def enqueue(job: dict) -> Path:
     """Tulis job JSON atomik ke pending/. ID menjadi nama file.
 
     Dua job di menit yang sama (stop A, langsung record B) akan beradu nama —
     os.replace diam-diam menimpa A dan WAV-nya terdampar. Bila dest sudah ada,
     append -2, -3, … ke nama pertama yang kosong; field id job ikut disuffix
-    agar JSON dan nama file selalu sepakat."""
+    (juga di dict pemanggil) agar JSON, INDEX, dan nama file selalu sepakat."""
     if not is_valid_id(job.get("id", "")):
         raise ValueError(f"id job ilegal: {job.get('id')!r} (hanya [A-Za-z0-9_-])")
     paths.ensure_dirs()
     stem = job["id"]
     n = 2
-    while (paths.queue_dir("pending") / f"{stem}.json").exists():
+    while job_exists(stem):
         stem = f"{job['id']}-{n}"
         n += 1
-    job = dict(job, id=stem)
+    job["id"] = stem
     dest = paths.queue_dir("pending") / f"{stem}.json"
     fd, tmp = tempfile.mkstemp(dir=dest.parent, suffix=".json.tmp")
     try:
@@ -55,7 +64,10 @@ def active_workers() -> int:
     for owner in paths.queue_dir("pending").glob("*.processing.owner"):
         try:
             data = json.loads(owner.read_text(encoding="utf-8"))
-            if time.time() - float(data["ts"]) < _OWNER_STALE_SEC:
+            # Owner segar milik proses yang sudah mati tidak boleh dihitung —
+            # job baru tidak akan pernah dapat worker selama 15 menit.
+            if (time.time() - float(data["ts"]) < _OWNER_STALE_SEC
+                    and session.process_alive(data)):
                 count += 1
         except (OSError, ValueError, KeyError, TypeError):
             continue
@@ -74,7 +86,11 @@ def spawn_worker(max_workers: int | None = None) -> None:
     to_spawn = max(0, min(limit, max(1, pending)) - active)
     kwargs: dict = {}
     if sys.platform == "win32":
-        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS
+        # Bukan DETACHED_PROCESS: itu membatalkan CREATE_NO_WINDOW, dan tiap
+        # ffmpeg anak worker memunculkan jendela konsol di tengah rapat.
+        kwargs["creationflags"] = (
+            subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+        )
     else:
         kwargs["start_new_session"] = True
     for _ in range(to_spawn):
@@ -89,12 +105,6 @@ def spawn_worker(max_workers: int | None = None) -> None:
         except OSError:
             # Worker tidak ter-spawn bukan error fatal job — user dapat jalankan manual.
             pass
-
-
-def new_job_id(name: str | None = None) -> str:
-    """ID default: tanggal-jam; --name di-append bila diberikan."""
-    stamp = datetime.now().strftime("%Y-%m-%d_%H%M")
-    return f"{stamp}-{name}" if name else stamp
 
 
 def new_record_id(name: str | None = None) -> str:

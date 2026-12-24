@@ -101,8 +101,8 @@ def test_record_sys_uses_loopback(meeting_home, monkeypatch):
     assert sr == 16000 and len(data) == 4000
 
 
-def test_record_both_writes_two_wavs_min_duration(meeting_home, monkeypatch, fake_sd):
-    """--both: dua thread, dua WAV; durasi = min(mic, sys); device_lost False."""
+def test_record_both_writes_two_wavs_longest_duration(meeting_home, monkeypatch, fake_sd):
+    """--both: dua thread, dua WAV; durasi = kanal terpanjang (sama dgn file final); device_lost False."""
     from meeting import paths, session
     paths.ensure_dirs()
     orig_sleep = recorder.time.sleep
@@ -144,7 +144,7 @@ def test_record_both_writes_two_wavs_min_duration(meeting_home, monkeypatch, fak
     assert len(meta["wav_paths"]) == 2  # mic + sys
     frames = sorted(sf.info(w).frames for w in meta["wav_paths"])
     assert frames == [4000, 8000]  # sys 0.25 s, mic 0.5 s
-    assert meta["duration_sec"] == pytest.approx(0.25)  # min(mic, sys)
+    assert meta["duration_sec"] == pytest.approx(0.5)  # kanal terpanjang
 
 
 def test_record_both_worker_crash_sets_device_lost(meeting_home, monkeypatch, fake_sd):
@@ -208,6 +208,7 @@ def test_record_device_lost_stops_clean(meeting_home, monkeypatch, fake_sd):
             raise FakeSD.PortAudioError("device unplugged")
 
     monkeypatch.setattr(FakeSD, "InputStream", DyingStream)
+    monkeypatch.setattr(recorder, "RECONNECT_GIVEUP_SEC", 0)  # jangan coba sambung ulang
 
     meta = recorder.record("mic", "2026-08-29_1400")
     assert meta["device_lost"] is True

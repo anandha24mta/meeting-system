@@ -33,6 +33,9 @@ VIDEO_SOURCE_EXTS = (".mp4", ".mkv")
 NATIVE_Q = {1: "0.5", 2: "1.0"}
 FDK_VBR = {1: "3", 2: "4"}
 BITRATE_TARGET = {1: 64000, 2: 128000}
+# Audio AAC sampai bitrate ini disalin apa adanya: potongan 15 menit masih muat
+# dalam satu request gateway (14 MiB).
+COPY_MAX_BITRATE = 129000
 
 
 class MediaError(RuntimeError):
@@ -136,6 +139,22 @@ def probe_video(path: Path | str, *, ffprobe: str | None = None, run=None) -> bo
     except Exception:
         return False
     return bool(out.stdout.strip())
+
+
+def copyable_aac_bitrate(path: Path | str, *, ffprobe: str | None, run=None) -> int | None:
+    """Bitrate bila audio sumber sudah AAC ringkas (bisa disalin tanpa encode)."""
+    if not ffprobe:
+        return None
+    try:
+        out = (run or subprocess.run)(
+            [ffprobe, "-v", "error", "-select_streams", "a:0", "-show_entries",
+             "stream=codec_name,bit_rate", "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=30,
+        )
+        codec, bitrate = out.stdout.strip().split(",")[:2]
+        return int(bitrate) if codec == "aac" and int(bitrate) <= COPY_MAX_BITRATE else None
+    except Exception:
+        return None
 
 
 def crf_args(crf: int = 23) -> list[str]:
@@ -270,16 +289,6 @@ def _probe_duration(path: Path, *, ffprobe: str | None = None) -> float:
         return 0.0
 
 
-def _unlink_quietly(paths: list[Path]) -> None:
-    """Hapus sumber setelah verify; kegagalan (mis. file masih dipegang proses
-    rekam di Windows) TIDAK boleh menggagalkan job - output sudah valid."""
-    for p in paths:
-        try:
-            p.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-
 def encode_recording_aac(wavs: list[Path], out_stem: str, cfg: dict) -> Path:
     """WAV -> m4a/AAC langsung (tanpa perantara FLAC), verify isi lalu hapus WAV.
 
@@ -288,7 +297,7 @@ def encode_recording_aac(wavs: list[Path], out_stem: str, cfg: dict) -> Path:
     tolak) sebelum sumber dihapus."""
     import soundfile as sf
 
-    from .finalizer import group_channels
+    from .finalizer import _unlink_sources_quietly, group_channels
 
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
@@ -326,7 +335,7 @@ def encode_recording_aac(wavs: list[Path], out_stem: str, cfg: dict) -> Path:
     finally:
         if merged is not None:
             merged.unlink(missing_ok=True)
-    _unlink_quietly(wavs)
+    _unlink_sources_quietly(wavs)
     return out
 
 

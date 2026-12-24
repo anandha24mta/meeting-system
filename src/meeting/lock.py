@@ -24,7 +24,7 @@ class FileLock:
         while True:
             try:
                 os.mkdir(str(self.path))
-            except FileExistsError:
+            except (FileExistsError, PermissionError):  # Windows: folder sedang dihapus = ACCESS_DENIED
                 if self._stale():
                     shutil.rmtree(self.path, ignore_errors=True)
                     continue

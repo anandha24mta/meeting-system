@@ -40,6 +40,7 @@ meeting record --sys      # audio sistem (Zoom/Meet dari speaker)
 meeting record --both     # mic + sistem (stereo: mic=kiri, sistem=kanan)
 meeting record --name standup
 meeting transcribe "C:\path\ke\file.mp4"
+meeting stop               # hentikan rekaman di terminal lain / tombol
 meeting status             # antrian + sesi rekam aktif + error terakhir
 meeting list               # INDEX.md
 meeting retry              # failed -> antrean
@@ -47,11 +48,21 @@ meeting devices            # listing / --mic "Nama" / --mic none
 meeting button             # tombol rekam melayang (tkinter)
 ```
 
-Hasil: `data/output/<id>/transcript.md` + `transcript.txt` + `meta.json`, `INDEX.md` di akar data, audio final di `data/recordings/` — tidak pernah dihapus otomatis. Transkripsi berjalan di background; terminal langsung bebas setelah rekam berhenti. Video besar: salin audio dulu tanpa re-encode (`ffmpeg -i in.mp4 -map 0:a:0 -vn -c:a copy out.m4a`) lalu transkrip `out.m4a` (~30× lebih kecil).
+Hasil: `data/output/<id>/transcript.md` + `transcript.txt` + `meta.json`, `INDEX.md` di akar data, audio final di `data/recordings/` — tidak pernah dihapus otomatis. Transkripsi berjalan di background; terminal langsung bebas setelah rekam berhenti. Dari video hanya audionya yang diambil, jadi file besar bisa langsung diberikan.
 
 ### Keandalan rekam (gaya OBS)
 
 Rekaman ditulis sebagai **segmen WAV berputar** (`<id>_mic_000.wav`, `_001.wav`, …) alih-alih satu file raksasa: setiap segmen yang selesai ditutup utuh di disk, dan manifest `<id>_mic_segments.json` diperbarui tiap rotasi. Flush berkala (`flush_interval_sec`) membuat audio yang sudah ditulis bisa dibaca meski proses dibunuh mendadak (kill/force-quit): data tersimpan, hanya frame yang belum di-flush (≤ beberapa detik) yang hilang. **Catatan:** flush bukan `fsync` — pada mati listrik/BSOD, segmen terakhir yang belum ditutup mungkin hilang. Sesi yatim terdeteksi saat `meeting record`/`button` berikutnya dan ditawarkan pemulihan dari segmennya; segmen tidak pernah dihapus diam-diam — yang tersapu saat ID bertabrakan dipindahkan ke `tmp/discarded/`, dan finalisasi memverifikasi durasi output sebelum menghapus sumber. ID rekaman kini unik per detik + suffix acak sehingga rekaman berturut-turut tidak saling menimpa.
+
+Saat hardware bermasalah:
+
+- **Device macet/dicabut** — dibuka ulang otomatis sampai 10 menit; jedanya diisi hening. Mic di `mic_device` yang hilang diganti mic default Windows.
+- **Speaker default berpindah** (headset dicolok) — loopback ikut pindah. Mic tidak ikut pindah selama mic lama masih hidup.
+- **`--both`, satu stream mati** — stream lain tetap direkam, dengan peringatan.
+- **Disk < 200 MB** — rekaman dihentikan rapi selagi masih bisa disimpan.
+- **Laptop** tidak tidur otomatis selama merekam. Menutup lid tetap menidurkannya; waktu tidur tidak masuk rekaman.
+
+Peringatan tampil di terminal (`[rekam] …`), tersimpan di field `events` job, dan membuat tombol melayang berwarna oranye.
 
 ## Format & kualitas audio
 
@@ -60,10 +71,10 @@ Input didukung langsung: `mp4`, `mkv`, `m4a`, `mp3`, `wav`, `flac`, `webm`, `ogg
 | Sumber | Default | `audio_codec: flac` |
 |---|---|---|
 | `meeting record` | AAC-LC VBR di `.m4a`, langsung dari WAV | FLAC 16 kHz lossless |
-| file `.m4a`/`.mp4`/`.mkv` | remux: video `-c:v copy`, audio AAC-LC VBR | file asli apa adanya |
+| file `.mp4`/`.mkv` | audio saja: disalin bila sudah AAC ≤128 kbps, selain itu AAC-LC VBR | file asli apa adanya |
 | file audio lain | file asli apa adanya | — |
 
-- `container`: `auto` (default) | `m4a` | `mp4` | `mkv`. `auto` = `.m4a` untuk rekaman, container sumber untuk input mp4/mkv.
+- `container`: `auto` (default) | `m4a` | `mp4` | `mkv`. `auto` = `.m4a` (audio saja). `mp4`/`mkv` = video sumber ikut disalin.
 - VBR AAC: `-q:a` (native ffmpeg) atau `-vbr` bila `libfdk_aac` ada; target ~64 kbps mono / ~128 kbps stereo, 16 kHz.
 - VFR hanya dipertahankan pada jalur passthrough video sumber (`-c:v copy`); tool tidak merekam video.
 - Meeting >20 menit dipecah ~15 menit dan **disalin sekejap** (`-c:a copy`, tanpa decode/encode ulang), ditranskrip paralel (default 2), digabung sesuai urutan waktu dengan penanda `Bagian`.

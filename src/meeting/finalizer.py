@@ -47,6 +47,7 @@ def _unlink_sources_quietly(paths: list[Path]) -> None:
     for p in paths:
         try:
             p.unlink(missing_ok=True)
+            p.with_name(p.stem.rsplit("_", 1)[0] + "_segments.json").unlink(missing_ok=True)
         except OSError:
             pass
 
@@ -264,6 +265,26 @@ def finalize(wav_paths: list[Path], out_stem: str, cfg: dict | None = None) -> P
     if _uses_opus(cfg):
         return _finalize_opus(wav_paths, out_stem, eff_cfg)
     return _finalize_flac(wav_paths, out_stem, eff_cfg)
+
+
+def existing_output(job: dict) -> Path | None:
+    """Hasil finalisasi run sebelumnya yang utuh, bila ada.
+
+    Worker bisa mati di antara "WAV dihapus" dan "job tersimpan"; tanpa ini
+    rekaman yang sebenarnya selamat dilaporkan sebagai WAV hilang."""
+    from . import media
+
+    for ext in ("m4a", "mp4", "mkv", "opus", "flac"):
+        out = paths.recordings_dir() / f"{job['id']}.{ext}"
+        if not out.exists():
+            continue
+        actual = codecs.probe_duration(out) or 0.0
+        expected = float(job.get("duration_sec") or 0.0)
+        if actual <= 0 or actual < expected - max(1.0, expected * 0.02):
+            continue
+        if ext == "flac" or media.verify_audio(out):
+            return out
+    return None
 
 
 def resolve_audio(job: dict) -> Path:

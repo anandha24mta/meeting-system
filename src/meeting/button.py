@@ -12,13 +12,14 @@ except ImportError:  # pragma: no cover
     tk = None
     messagebox = None
 
-from . import config, indexmd, paths, queuer, recorder, recover, session
+from . import config, paths, queuer, recorder, recover, session, submit
 
 SIZE = 36
 BG = "#1e1e1e"
 IDLE_COLOR = "#888888"
 REC_COLOR = "#e53935"
 OK_COLOR = "#43a047"
+WARN_COLOR = "#fb8c00"
 TICK_MS = 120
 
 
@@ -59,6 +60,10 @@ class FloatingButton:
         self.state = ButtonState()
         self.rec_thread: threading.Thread | None = None
         self.rec_meta: dict | None = None
+        self._alert_until = 0.0
+        self._alert_text = ""
+        # Dipanggil dari thread perekam: hanya set variabel, Tk digambar di _tick.
+        recorder.on_event = self._on_recorder_event
 
         self.root = tk.Tk()
         self.root.title("meeting")
@@ -124,11 +129,16 @@ class FloatingButton:
         config.update(button_x=self.root.winfo_x(), button_y=self.root.winfo_y())
         if self.state.phase == "recording":
             session.request_stop()
-            time.sleep(1.0)  # beri waktu thread recorder menutup WAV sebelum proses exit
+            if self.rec_thread is not None:
+                self.rec_thread.join(timeout=20)
+            if self.rec_meta is not None:
+                self._after_record_stopped()  # langsung antre, tanpa perlu pemulihan
         self.root.destroy()
 
     def _show_context_menu(self, ev):
         menu = tk.Menu(self.root, tearoff=0)
+        if self._alert_text:
+            menu.add_command(label=self._alert_text[:100], state="disabled")
         menu.add_command(label="Keluar", command=self._quit)
         menu.tk_popup(ev.x_root, ev.y_root)
 
@@ -136,8 +146,8 @@ class FloatingButton:
         if self.state.phase == "recording":
             if not messagebox.askyesno(
                 "Keluar saat merekam?",
-                "Rekaman sedang berjalan. Yakin mau keluar? Rekaman akan disimpan "
-                "dan bisa dipulihkan saat tombol dibuka lagi.",
+                "Rekaman sedang berjalan. Yakin mau keluar? Rekaman dihentikan, "
+                "disimpan, dan ditranskrip.",
             ):
                 return
         self._on_close()
@@ -150,6 +160,13 @@ class FloatingButton:
         source = cfg.get("default_source", "mic")
         job_id = queuer.new_record_id()
         try:
+            paths.ensure_dirs()
+            recorder.check_disk(paths.tmp_dir(), est_hours=3.0,
+                                streams=2 if source == "both" else 1)
+        except recorder.RecorderError as e:
+            messagebox.showwarning("Disk penuh", str(e))
+            return
+        try:
             session.start({
                 "source": source, "id": job_id, "wav_paths": [],
                 "device": cfg.get("mic_device") or "default",
@@ -159,6 +176,7 @@ class FloatingButton:
             return
         self.state.start(source, job_id)
         self.rec_meta = None
+        self._alert_text = ""
         self.rec_thread = threading.Thread(
             target=self._record_worker, args=(source, job_id, cfg), daemon=True
         )
@@ -167,50 +185,41 @@ class FloatingButton:
     def _record_worker(self, source, job_id, cfg):
         try:
             self.rec_meta = recorder.record(source, job_id, mic_device=cfg.get("mic_device"))
-        except Exception:
+        except Exception as e:
             # device gagal total (RecorderError, import, disk) — jangan biarkan
             # tombol wedged merah selamanya; route ke jalur buang yang sama
-            self.rec_meta = {"duration_sec": 0, "wav_paths": [], "device": "error", "device_lost": True}
-        try:
-            self.root.after(0, self._after_record_stopped)
-        except Exception:
-            pass  # root sudah di-destroy — sesi yatim ditangani recovery saat klik berikutnya
+            self.rec_meta = {"duration_sec": 0, "wav_paths": [], "device": str(e), "device_lost": True}
+        # _tick melihat thread selesai lalu memanggil _after_record_stopped.
 
     def _stop_recording(self):
         session.request_stop()
 
+    def _on_recorder_event(self, msg: str) -> None:
+        self._alert_text = msg
+        self._alert_until = time.monotonic() + 8.0
+
     def _after_record_stopped(self):
         meta = self.rec_meta or {"duration_sec": 0, "wav_paths": [], "device": "?"}
+        source, job_id = self.state.source, self.state.job_id
+        self.state.stop()  # tombol selalu kembali siap, apa pun yang terjadi di bawah
         if not meta.get("wav_paths"):
-            session.finish()
-            self.state.stop()
+            paths.session_file().unlink(missing_ok=True)
+            session.clear_stop_flag()
+            messagebox.showwarning("Rekaman gagal", f"Tidak ada audio terekam: {meta.get('device')}")
             return
-        wav_rel = [str(w.relative_to(paths.home() / "data")) for w in meta["wav_paths"]]
-        session_meta = session.finish()
-        job = {
-            "id": self.state.job_id,
-            "created_at": session_meta.get("started_at"),
-            "source": self.state.source,
-            "audio": f"recordings/{self.state.job_id}.flac",
-            "wav": wav_rel[0] if len(wav_rel) == 1 else wav_rel,
-            "original_path": None,
-            "needs_finalization": True,
-            "duration_sec": meta["duration_sec"],
-            "device": meta["device"],
-            "model": config.load()["model"],
-            "status": "pending",
-        }
-        queuer.enqueue(job)
-        indexmd.upsert({
-            "id": job["id"],
-            "tanggal": (job["created_at"] or "").replace("T", " "),
-            "durasi": indexmd.fmt_duration(job["duration_sec"]),
-            "status": "pending",
-            "path": f"data/output/{job['id']}/transcript.md",
-        })
-        queuer.spawn_worker()
-        self.state.stop()
+        started = (session.active() or {}).get("started_at")
+        try:
+            submit.submit_recording(job_id, source, meta, started)
+        except Exception as e:
+            messagebox.showerror(
+                "Gagal menyimpan ke antrean",
+                f"{e}\n\nAudio tetap ada di {paths.tmp_dir()}.",
+            )
+            return
         self._flash_saved()
+        if meta.get("device_lost"):
+            messagebox.showwarning(
+                "Rekaman mungkin tidak lengkap", str(meta.get("device")))
 
     # ---------- render ----------
 
@@ -218,13 +227,17 @@ class FloatingButton:
         self._saved_until = time.monotonic() + 1.5
 
     def _tick(self):
+        if (self.state.phase == "recording" and self.rec_thread is not None
+                and not self.rec_thread.is_alive()):
+            self._after_record_stopped()
         self._pulse_t += 0.12
         c = self.canvas
         c.delete("all")
         w, h = SIZE, SIZE
         if self.state.phase == "recording":
             r = 9 + 2.5 * (0.5 + 0.5 * ((self._pulse_t * 2) % 2 - 1))
-            c.create_oval(w/2 - r, h/2 - r, w/2 + r, h/2 + r, fill=REC_COLOR, outline="")
+            c.create_oval(w/2 - r, h/2 - r, w/2 + r, h/2 + r, outline="",
+                          fill=WARN_COLOR if self._alert_until > time.monotonic() else REC_COLOR)
             c.create_text(w/2, h - 6, text=_fmt(self.state.elapsed_sec),
                           fill="white", font=("Segoe UI", 6))
         elif getattr(self, "_saved_until", 0) > time.monotonic():

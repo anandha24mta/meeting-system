@@ -4,14 +4,14 @@ atau simpan ke discarded/ (tidak pernah hapus diam-diam).
 WAV kandidat TIDAK diambil dari meta["wav_paths"] saja — producer (cli.cmd_record,
 button) selalu menulis `wav_paths: []` karena file session tidak pernah di-update
 selama rekaman. Kandidat diglob dari tmp/ (id_mic/id_sys) lalu di-union dgn
-wav_paths agar shape lama tetap jalan. Jalur confirmed failure-safe: gagal pun
+wav_paths agar shape lama tetap jalan. Jalur confirmed failure-safe: gagal antre pun
 session file dihapus & WAV dipindah ke discarded/ — tool tidak pernah wedged."""
 from __future__ import annotations
 
 import shutil
 from pathlib import Path
 
-from . import config, finalizer, indexmd, media, paths, queuer, session
+from . import indexmd, paths, queuer, session, submit
 
 
 def find_orphans() -> list[dict]:
@@ -27,6 +27,10 @@ def offer_recovery(ui_confirm) -> dict | None:
     if not orphans:
         return None
     meta = orphans[0]
+    if queuer.job_exists(str(meta.get("id", ""))):
+        # proses mati tepat setelah job diantrekan — tidak ada yang perlu dipulihkan
+        paths.session_file().unlink(missing_ok=True)
+        return None
     cands = _wav_paths(meta)
     dur = _frames(cands, str(meta.get("id", ""))) / 16000  # hitung SEBELUM finalize — finalize menghapus WAV
     durasi = indexmd.fmt_duration(dur)
@@ -44,54 +48,21 @@ def offer_recovery(ui_confirm) -> dict | None:
     wavs = [w for w in cands if w.exists()]
     try:
         if not wavs:
-            raise finalizer.FinalizeError("tidak ada WAV input")
-        cfg = config.load()
-        aac = False
-        if media.wants_aac(cfg) and shutil.which("ffmpeg"):
-            try:
-                final = media.encode_recording_aac(wavs, meta["id"], cfg)
-                aac = True
-            except Exception:
-                final = finalizer.finalize(wavs, meta["id"])
-        else:
-            final = finalizer.finalize(wavs, meta["id"])
-        job = {
-            "id": meta["id"],
-            "created_at": meta.get("started_at") or "unknown",
-            "source": meta.get("source", "mic"),
-            "audio": str(final.relative_to(paths.home() / "data")),
-            "wav": None,
-            "original_path": None,
-            "needs_finalization": False,
-            "duration_sec": dur,
-            "device": meta.get("device"),
-            "model": _current_model(),
-            "status": "pending",
-        }
-        if aac:
-            job["codec"] = "aac"
-            job["container"] = media.container_for(cfg)
-            job["vbr"] = True
-        queuer.enqueue(job)
-        indexmd.upsert(
-            {
-                "id": job["id"],
-                "tanggal": (job["created_at"] or "").replace("T", " "),
-                "durasi": indexmd.fmt_duration(job["duration_sec"]),
-                "status": "pending",
-                "path": f"data/output/{job['id']}/transcript.md",
-            }
+            raise RuntimeError("tidak ada WAV yang tersisa")
+        # Finalisasi dikerjakan worker: user yang mau mulai merekam tidak
+        # menunggu encode rekaman lama.
+        return submit.submit_recording(
+            meta["id"], meta.get("source", "mic"),
+            {"duration_sec": dur, "wav_paths": wavs, "device": meta.get("device")},
+            meta.get("started_at") or "unknown",
         )
     except Exception as e:
-        # gagal finalize/enqueue → JANGAN wedge: selamatkan WAV ke discarded/
+        # gagal enqueue → JANGAN wedge: selamatkan WAV ke discarded/
         # (tidak pernah hapus), hapus session file, laporkan via return None.
         _discard([w for w in cands if w.exists()])
         paths.session_file().unlink(missing_ok=True)
         print(f"gagal memulihkan sesi yatim {meta['id']}: {e}", file=_stderr())
         return None
-    paths.session_file().unlink(missing_ok=True)
-    queuer.spawn_worker()
-    return job
 
 
 def _stderr():
@@ -154,9 +125,3 @@ def _frames(cands: list[Path], job_id: str = "") -> int:
         max((recorder._frames_of(p) for p in other), default=0),
     ]
     return max(parts)
-
-
-def _current_model() -> str:
-    from . import config
-
-    return config.load().get("model", "gemini-3.5-flash-lite")
