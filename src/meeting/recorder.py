@@ -261,150 +261,398 @@ def _flush_interval() -> float:
         return DEFAULT_FLUSH_INTERVAL_SEC
 
 
-def _record_mic(job_id: str, wav: Path, mic_device: str | None) -> float:
-    """sounddevice blocking stream; return durasi detik. Raise _Stop bila device hilang."""
+class _WriteError(_Stop):
+    """Disk gagal ditulis — semua stream harus berhenti, bukan coba ulang."""
+
+
+# Tanpa frame selama ini = device mati diam-diam (PortAudio tidak melapor saat
+# USB dicabut: callback hanya berhenti dipanggil).
+STALL_SEC = 3.0
+RECONNECT_GIVEUP_SEC = 600.0  # device yang pernah hidup: coba sambung selama ini
+OPEN_ATTEMPTS = 3             # device yang belum pernah hidup: gagal cepat
+START_PAD_SEC = 0.25          # selisih mulai antar-stream yang disamakan
+GAP_PAD_SEC = 1.0             # lubang di tengah yang diisi hening
+MAX_AHEAD_SEC = 2.0           # data melebihi jam (hening palsu pasca-sleep) dibuang
+SUSPEND_JUMP_SEC = 10.0       # lompatan jam = laptop tidur, bukan hening rapat
+SPEAKER_CHECK_SEC = 2.0
+MIC_SILENT_WARN_SEC = 20.0
+MIC_SILENT_PEAK = 0.0005
+DISK_CHECK_SEC = 15.0
+MIN_FREE_BYTES = 200 * 1024 * 1024
+
+
+def _print_event(msg: str) -> None:
+    import sys
+
+    print(f"[rekam] {msg}", file=sys.stderr, flush=True)
+
+
+# Hook pemberitahuan saat merekam; tombol melayang menggantinya dengan indikator.
+on_event = _print_event
+
+
+class _Clock:
+    """Jam bersama semua stream; waktu saat laptop tidur tidak dihitung."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._last = time.monotonic()
+        self._skipped = 0.0
+        self.origin = self._last
+
+    def now(self) -> float:
+        with self._lock:
+            t = time.monotonic()
+            if t - self._last > SUSPEND_JUMP_SEC:
+                self._skipped += t - self._last
+            self._last = t
+            return t - self._skipped
+
+
+class _Track:
+    """Satu kanal: menjaga jumlah frame tetap sejalan dengan jam bersama."""
+
+    def __init__(self, base: Path, clock: _Clock | None, aligned: bool,
+                 events: list[str] | None, label: str) -> None:
+        self.clock = clock or _Clock()
+        self.aligned = aligned
+        self.events = events if events is not None else []
+        self.label = label
+        self.peak = 0.0
+        self.live = False  # pernah menerima frame
+        self._origin: float | None = self.clock.origin if aligned else None
+        self.writer = _SegmentedWriter(base, _segment_sec())
+
+    def event(self, msg: str) -> None:
+        text = f"{self.label}: {msg}"
+        self.events.append(text)
+        try:
+            on_event(text)
+        except Exception:
+            pass  # indikator gagal tidak boleh mematikan rekaman
+
+    def write(self, data, at: float | None = None) -> None:
+        """`at` = jam saat blok selesai ditangkap."""
+        n = len(data)
+        if n == 0:
+            return
+        at = self.clock.now() if at is None else at
+        if self._origin is None:
+            self._origin = at - n / SAMPLE_RATE
+        behind = int((at - self._origin) * SAMPLE_RATE) - (self.writer.frames + n)
+        limit = GAP_PAD_SEC if self.live else START_PAD_SEC
+        try:
+            if behind > limit * SAMPLE_RATE:
+                self._pad(behind)
+            elif behind < -MAX_AHEAD_SEC * SAMPLE_RATE:
+                return
+            self.writer.write(data)
+        except Exception as e:  # disk penuh dll: jangan mati diam-diam
+            raise _WriteError(f"{self.label} write error: {e}") from e
+        self.live = True
+        self.peak = max(self.peak, float(np.abs(data).max()))
+
+    def _pad(self, frames: int) -> None:
+        while frames > 0:
+            n = min(frames, SAMPLE_RATE)
+            self.writer.write(np.zeros((n, 1), dtype=np.float32))
+            frames -= n
+
+    def close(self) -> None:
+        self.writer.close()
+
+    def check_closed(self) -> None:
+        if self.writer.close_error is not None:
+            raise _WriteError(
+                f"{self.label} write error saat menutup segmen: {self.writer.close_error}"
+            )
+
+    @property
+    def seconds(self) -> float:
+        return self.writer.frames / SAMPLE_RATE
+
+
+def _pause(seconds: float) -> None:
+    deadline = time.monotonic() + seconds
+    while not session.stop_requested() and time.monotonic() < deadline:
+        time.sleep(0.2)
+
+
+def _run_with_reconnect(track: _Track, capture) -> None:
+    """Jalankan `capture()` sampai stop; device yang putus dibuka ulang.
+
+    `capture` kembali normal = stop diminta. Exception = device bermasalah."""
+    failing_since: float | None = None
+    attempts = 0
+    while True:
+        frames_before = track.writer.frames
+        try:
+            capture(attempts)
+            return
+        except _WriteError:
+            raise
+        except Exception as e:
+            now = time.monotonic()
+            if track.writer.frames > frames_before or failing_since is None:
+                failing_since, attempts = now, 0
+                if track.live:
+                    track.event(f"terputus ({e}) — mencoba menyambung ulang")
+            attempts += 1
+            give_up = (
+                now - failing_since >= RECONNECT_GIVEUP_SEC if track.live
+                else attempts >= OPEN_ATTEMPTS
+            )
+            if give_up or session.stop_requested():
+                raise _Stop(f"{track.label} device error: {e}") from e
+        _pause(min(5.0, 0.5 * attempts))
+
+
+def _record_mic(job_id: str, wav: Path, mic_device: str | None,
+                clock: _Clock | None = None, aligned: bool = False,
+                events: list[str] | None = None) -> float:
+    """sounddevice; return durasi detik. Raise _Stop bila device hilang.
+
+    Callback PortAudio hanya menaruh blok di antrean — I/O disk di callback
+    realtime membuat audio terlewat saat disk lambat."""
+    import queue
+
     import sounddevice as sd
 
-    frames = [0]
-    errors: list[Exception] = []
+    track = _Track(wav, clock, aligned, events, "mic")
+    started = track.clock.now()
+    warned = [False]
 
-    def callback(indata, frame_count, time_info, status):
+    def capture(attempt: int) -> None:
+        blocks: queue.SimpleQueue = queue.SimpleQueue()
+        device = mic_device
+        if attempt:
+            _refresh_portaudio(sd)  # daftar device PortAudio beku sejak init
+            if mic_device is not None and attempt >= 2:
+                device = None  # mic pilihan hilang: lebih baik mic default daripada kosong
+
+        def callback(indata, frame_count, time_info, status):
+            blocks.put((track.clock.now(), indata.copy()))
+
+        def drain() -> bool:
+            got = False
+            while True:
+                try:
+                    at, data = blocks.get_nowait()
+                except queue.Empty:
+                    return got
+                track.write(data, at)
+                got = True
+
         try:
-            writer.write(indata.copy())
-            frames[0] += frame_count
-        except Exception as e:  # disk penuh dll: jangan mati diam-diam
-            errors.append(e)
-            abort = getattr(sd, "CallbackAbort", None)
-            if abort is not None:
-                raise abort(str(e)) from e
-            raise
+            with sd.InputStream(
+                samplerate=SAMPLE_RATE, channels=1, dtype="float32",
+                callback=callback, device=device,
+            ) as stream:
+                stream.start()
+                if attempt:
+                    track.event("tersambung lagi" + (
+                        " (memakai mic default)" if device != mic_device else ""))
+                last = time.monotonic()
+                while True:
+                    stopping = session.stop_requested()
+                    if drain():
+                        last = time.monotonic()
+                    elif time.monotonic() - last > STALL_SEC:
+                        raise RuntimeError(f"tidak ada audio selama {STALL_SEC:.0f} detik")
+                    if stopping:
+                        break
+                    if (not warned[0]
+                            and track.clock.now() - started > MIC_SILENT_WARN_SEC):
+                        warned[0] = True
+                        if track.peak < MIC_SILENT_PEAK:
+                            track.event(
+                                "belum ada suara tertangkap — cek mute, izin "
+                                "mikrofon Windows, atau `meeting devices`")
+                    time.sleep(0.2)
+        finally:
+            drain()  # termasuk blok terakhir yang datang saat stream ditutup
 
-    writer = _SegmentedWriter(wav, _segment_sec())
     try:
-        with sd.InputStream(
-            samplerate=SAMPLE_RATE, channels=1, dtype="float32",
-            callback=callback, device=mic_device,
-        ) as stream:
-            stream.start()
-            while not session.stop_requested():
-                if errors:
-                    raise _Stop(f"mic write error: {errors[0]}")
-                time.sleep(0.2)
-    except (sd.PortAudioError, ValueError) as e:  # ValueError: device hilang dr config
-        raise _Stop(f"mic device error: {e}") from e
+        _run_with_reconnect(track, capture)
     finally:
-        writer.close()
-    if writer.close_error is not None:
-        raise _Stop(f"mic write error saat menutup segmen: {writer.close_error}")
-    if errors:  # error callback yang sempat lolos sebelum stop flag
-        raise _Stop(f"mic write error: {errors[0]}")
-    return frames[0] / SAMPLE_RATE
+        track.close()
+    track.check_closed()
+    return track.seconds
 
 
-def _record_sys(job_id: str, wav: Path) -> float:
+def _refresh_portaudio(sd) -> None:
+    try:
+        sd._terminate()
+        sd._initialize()
+    except Exception:
+        pass
+
+
+def _record_sys(job_id: str, wav: Path, clock: _Clock | None = None,
+                aligned: bool = False, events: list[str] | None = None) -> float:
     """soundcard WASAPI loopback; return durasi detik.
-    Recorder soundcard bukan iterable — baca blok lewat record(numframes=...) yang blocking."""
+
+    Mengikuti speaker default: headset yang dicolok di tengah rapat memindahkan
+    suara ke device lain, dan loopback device lama hanya berisi hening."""
     import soundcard as sc
 
     blocksize = 8000
-    spk = sc.default_speaker()
-    mic = sc.get_microphone(id=str(spk.name), include_loopback=True)
-    writer = _SegmentedWriter(wav, _segment_sec())
-    n = 0
+    track = _Track(wav, clock, aligned, events, "loopback")
+
+    def speaker_id(spk):
+        return getattr(spk, "id", None) or str(spk.name)
+
+    def capture(attempt: int) -> None:
+        while True:
+            spk = sc.default_speaker()
+            current = speaker_id(spk)
+            mic = sc.get_microphone(id=current, include_loopback=True)
+            with mic.recorder(samplerate=SAMPLE_RATE, blocksize=blocksize,
+                              channels=1, exclusive_mode=False) as rec:
+                if attempt:
+                    track.event("tersambung lagi")
+                    attempt = 0
+                checked = time.monotonic()
+                while True:
+                    block = rec.record(numframes=blocksize)
+                    track.write(np.asarray(block, dtype=np.float32).reshape(-1, 1))
+                    if session.stop_requested():
+                        return
+                    if time.monotonic() - checked >= SPEAKER_CHECK_SEC:
+                        checked = time.monotonic()
+                        new = sc.default_speaker()
+                        if speaker_id(new) != current:
+                            track.event(f"speaker default pindah ke {new.name}")
+                            break
+
     try:
-        with mic.recorder(samplerate=SAMPLE_RATE, blocksize=blocksize,
-                          channels=1, exclusive_mode=False) as rec:
-            while not session.stop_requested():
-                block = rec.record(numframes=blocksize)
-                writer.write(np.asarray(block, dtype=np.float32).reshape(-1, 1))
-                n += len(block)
-    except Exception as e:  # termasuk device dicabut
-        raise _Stop(f"loopback error: {e}") from e
+        _run_with_reconnect(track, capture)
     finally:
-        writer.close()
-    if writer.close_error is not None:
-        raise _Stop(f"loopback write error saat menutup segmen: {writer.close_error}")
-    return n / SAMPLE_RATE
+        track.close()
+    track.check_closed()
+    return track.seconds
+
+
+class _KeepAwake:
+    """Cegah Windows tidur otomatis selama merekam (tutup lid tetap tidur)."""
+
+    ES_CONTINUOUS = 0x80000000
+    ES_SYSTEM_REQUIRED = 0x00000001
+
+    def _set(self, flags: int) -> None:
+        import sys
+
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+
+            ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(flags))
+        except Exception:
+            pass
+
+    def __enter__(self):
+        self._set(self.ES_CONTINUOUS | self.ES_SYSTEM_REQUIRED)
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._set(self.ES_CONTINUOUS)
+
+
+def _disk_low(where: Path) -> bool:
+    try:
+        return shutil.disk_usage(where).free < MIN_FREE_BYTES
+    except OSError:
+        return False
+
+
+def _loopback_name() -> str:
+    import sys
+
+    try:
+        return f"{sys.modules['soundcard'].default_speaker().name} loopback"
+    except Exception:
+        return "loopback"
 
 
 def record(source: str, job_id: str, mic_device: str | None = None) -> dict:
-    """Rekam hingga stop-flag. Return meta utk session/CLI."""
+    """Rekam hingga stop-flag. Return meta utk session/CLI.
+
+    Tiap stream berjalan di thread sendiri dengan jam bersama. Stream yang mati
+    permanen tidak menghentikan stream lain — hanya gagal tulis yang menghentikan
+    semuanya."""
+    if source not in ("mic", "sys", "both"):
+        raise RecorderError(f"sumber tidak dikenal: {source!r} (mic|sys|both)")
     paths.ensure_dirs()
     tmp = paths.tmp_dir()
-    device = "mic default"
-    lost = False
+    clock = _Clock()
+    aligned = source == "both"
+    events: list[str] = []
+    errs: list[Exception] = []
+    bases = [tmp / f"{job_id}_{side}" for side in ("mic", "sys") if source in (side, "both")]
 
-    if source == "mic":
-        base = tmp / f"{job_id}_mic"
+    def run(fn, *args) -> None:
         try:
-            dur = _record_mic(job_id, base, mic_device)
-        except _Stop as e:
-            lost = True
-            dur = _total_frames(segments_of(base)) / SAMPLE_RATE
-            device = str(e)
-        if not lost:
-            device = mic_device or "mic default"
-        wavs = segments_of(base)
-    elif source == "sys":
-        base = tmp / f"{job_id}_sys"
+            fn(*args, clock, aligned, events)
+        except Exception as e:  # _Stop, import gagal, dll — dilaporkan lewat meta
+            errs.append(e)
+            if isinstance(e, _WriteError):
+                session.request_stop()
+
+    threads = []
+    if source in ("mic", "both"):
+        threads.append(threading.Thread(
+            target=run, args=(_record_mic, job_id, tmp / f"{job_id}_mic", mic_device), daemon=True))
+    if source in ("sys", "both"):
+        threads.append(threading.Thread(
+            target=run, args=(_record_sys, job_id, tmp / f"{job_id}_sys"), daemon=True))
+
+    with _KeepAwake():
+        for t in threads:
+            t.start()
         try:
-            dur = _record_sys(job_id, base)
-        except _Stop as e:
-            lost = True
-            dur = _total_frames(segments_of(base)) / SAMPLE_RATE
-            device = str(e)
-        if not lost:
-            import sys as _s
-            if "soundcard" in _s.modules:
-                device = f"{_s.modules['soundcard'].default_speaker().name} loopback"
-        wavs = segments_of(base)
-    elif source == "both":
-        base_m = tmp / f"{job_id}_mic"
-        base_s = tmp / f"{job_id}_sys"
-        errs: list[Exception] = []
-
-        def run_mic():
-            try:
-                _record_mic(job_id, base_m, mic_device)
-            except Exception as e:  # _Stop, disk-full, import gagal — semua berhenti rapi
-                errs.append(e)
-
-        def run_sys():
-            try:
-                _record_sys(job_id, base_s)
-            except Exception as e:
-                errs.append(e)
-
-        tm = threading.Thread(target=run_mic, daemon=True)
-        ts = threading.Thread(target=run_sys, daemon=True)
-        tm.start(); ts.start()
-        try:
-            while (tm.is_alive() or ts.is_alive()) and not session.stop_requested() and not errs:
+            reported = 0
+            disk_checked = time.monotonic()
+            while any(t.is_alive() for t in threads) and not session.stop_requested():
+                clock.now()  # detak: membedakan laptop tidur dari device macet
+                if len(errs) > reported:
+                    reported = len(errs)
+                    if any(t.is_alive() for t in threads):
+                        on_event(f"{errs[-1]} — stream lain tetap direkam")
+                if time.monotonic() - disk_checked > DISK_CHECK_SEC:
+                    disk_checked = time.monotonic()
+                    if _disk_low(tmp):
+                        events.append("disk hampir penuh — rekaman dihentikan")
+                        on_event(events[-1])
+                        session.request_stop()
                 time.sleep(0.2)
         except KeyboardInterrupt:
             session.request_stop()
-            _join_deadline(tm, ts)
+            _join_deadline(*threads)
             raise
-        if errs:
-            lost = True
-            session.request_stop()  # satu stream mati → hentikan juga satunya
-        _join_deadline(tm, ts)
-        mic_segs = segments_of(base_m)
-        sys_segs = segments_of(base_s)
-        sides = [n for n in (_total_frames(mic_segs), _total_frames(sys_segs)) if n]
-        dur = min(sides) / SAMPLE_RATE if sides else 0.0
-        wavs = mic_segs + sys_segs
-        if tm.is_alive() or ts.is_alive():
-            lost = True
-            device = f"{device}; stream belum berhenti saat snapshot"
-    else:
-        raise RecorderError(f"sumber tidak dikenal: {source!r} (mic|sys|both)")
+        _join_deadline(*threads)
 
-    wavs = [w for w in wavs if w.exists() and _frames_of(w) > 0]
+    # Error yang bukan masalah device (mis. RecorderError) tanpa audio sama
+    # sekali harus terlihat pemanggil, bukan jadi "tidak ada audio".
+    wavs = [w for base in bases for w in segments_of(base)]
+    if not wavs and errs and not isinstance(errs[0], _Stop):
+        raise errs[0]
+
+    stuck = any(t.is_alive() for t in threads)
+    device = "mic default" if source == "both" else (
+        mic_device or "mic default" if source == "mic" else "")
+    if errs:
+        device = "; ".join(str(e) for e in errs)
+    elif source == "sys":
+        device = _loopback_name()
+    if stuck:
+        device = f"{device}; stream belum berhenti saat snapshot"
+    sides = [_total_frames(segments_of(base)) for base in bases]
     return {
-        "duration_sec": dur,
+        "duration_sec": max(sides) / SAMPLE_RATE,
         "wav_paths": wavs,
         "segments": wavs,
         "device": device,
-        "device_lost": lost,
+        "device_lost": bool(errs) or stuck,
+        "events": events,
     }
