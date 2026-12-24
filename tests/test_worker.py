@@ -370,6 +370,8 @@ def test_aac_opt_in_finalizes_to_m4a(meeting_home, monkeypatch):
 
     monkeypatch.setattr(media, "encode_aac", fake_encode)
     monkeypatch.setattr(media, "verify_audio", lambda *a, **kw: True)
+    # Output palsu: probe durasi harus sama dengan sumber agar lolos gate fail-closed.
+    monkeypatch.setattr(media, "_probe_duration", lambda p, **kw: 0.3)
     monkeypatch.setattr(worker, "transcribe_audio", FakeTranscriber())
     queuer.enqueue(make_job(id=job_id, wav=f"tmp/{wav.name}", needs_finalization=True))
     assert worker.run_once() is True

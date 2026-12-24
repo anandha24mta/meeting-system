@@ -44,7 +44,7 @@ def cmd_record(args) -> int:
     # pemulihan sesi yatim dulu (bila ada) — jangan tumpang tindih
     recover.offer_recovery(ui_confirm=_confirm)
 
-    job_id = queuer.new_job_id(args.name)
+    job_id = queuer.new_record_id(args.name)
     if not queuer.is_valid_id(job_id):
         _eprint(f"nama tidak valid: {job_id!r} (hanya huruf/angka/-/_)")
         return 1
@@ -75,10 +75,23 @@ def cmd_record(args) -> int:
         time.sleep(1.0)  # beri waktu loop poll kedua stream melihat flag & close WAV
         meta = _meta_from_disk(job_id, source)
 
+    except Exception as e:
+        # Error rekam apa pun (device hilang, RecorderError, dll): jangan
+        # meninggalkan session yatim yang memicu prompt pemulihan palsu.
+        session.finish()
+        _eprint(f"rekam gagal: {type(e).__name__}: {e}")
+        return 1
+
     if not meta["wav_paths"]:
         _eprint("tidak ada audio terekam — sesi dibatalkan")
         session.finish()
         return 1
+
+    if meta.get("device_lost"):
+        _eprint(
+            "PERINGATAN: satu stream mati sebelum stop — "
+            f"rekaman mungkin tidak lengkap ({meta.get('device')})"
+        )
 
     wav_rel = [str(w.relative_to(paths.home() / "data")) for w in meta["wav_paths"]]
     session.finish()
@@ -123,21 +136,22 @@ def _confirm(msg: str) -> bool:
 
 
 def _meta_from_disk(job_id: str, source: str) -> dict:
-    """Setelah Ctrl+C: bangun meta dari WAV incremental yang ada di tmp/."""
-    import soundfile as sf
+    """Setelah Ctrl+C: bangun meta dari segmen/WAV yang ada di tmp/.
 
+    Recorder menulis segmen (<id>_mic_000.wav, ...), bukan satu file;
+    segmen disambung urut waktu dan durasi dihitung per sumber."""
     suffixes = {"mic": ["_mic"], "sys": ["_sys"], "both": ["_mic", "_sys"]}.get(source, ["_mic", "_sys"])
-    wavs = []
+    wavs: list[Path] = []
+    sides: list[int] = []
     for suf in suffixes:
-        p = paths.tmp_dir() / f"{job_id}{suf}.wav"
-        if p.exists():
-            wavs.append(p)
-    dur = 0.0
-    for w in wavs:
-        try:
-            dur = max(dur, sf.info(w).frames / 16000)
-        except Exception:
-            pass
+        base = paths.tmp_dir() / f"{job_id}{suf}"
+        segs = recorder.segments_of(base)
+        if not segs and base.with_suffix(".wav").exists():
+            segs = [base.with_suffix(".wav")]
+        if segs:
+            wavs.extend(segs)
+            sides.append(recorder._total_frames(segs))
+    dur = (min(sides) if sides else 0) / recorder.SAMPLE_RATE
     return {"duration_sec": dur, "wav_paths": wavs, "device": "unknown", "device_lost": False}
 
 
@@ -367,7 +381,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--sys", action="store_true", help="audio sistem (loopback)")
     pr.add_argument("--mic", action="store_true", help="mikrofon")
     pr.add_argument("--both", action="store_true", help="mic + audio sistem")
-    pr.add_argument("--name", default=None, help="nama job (default: tanggal-jam)")
+    pr.add_argument("--name", default=None, help="nama job (default: tanggal-jam-detik + suffix acak)")
     pr.add_argument(
         "--max-workers", type=int, default=None,
         help="maks worker paralel saat antrean penuh (default: 4, atau config)",

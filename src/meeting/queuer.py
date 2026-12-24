@@ -95,3 +95,16 @@ def new_job_id(name: str | None = None) -> str:
     """ID default: tanggal-jam; --name di-append bila diberikan."""
     stamp = datetime.now().strftime("%Y-%m-%d_%H%M")
     return f"{stamp}-{name}" if name else stamp
+
+
+def new_record_id(name: str | None = None) -> str:
+    """ID rekaman: unik per detik + suffix acak.
+
+    Segmen recorder memakai ID sebagai base nama file; ID yang hanya
+    beresolusi menit bisa bertabrakan antar-rekaman dan menimpa segmen."""
+    import secrets
+
+    stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+    suffix = secrets.token_hex(2)
+    parts = [stamp, suffix] + ([name] if name else [])
+    return "-".join(parts)

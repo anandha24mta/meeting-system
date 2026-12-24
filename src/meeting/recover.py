@@ -28,7 +28,7 @@ def offer_recovery(ui_confirm) -> dict | None:
         return None
     meta = orphans[0]
     cands = _wav_paths(meta)
-    dur = _frames(cands) / 16000  # hitung SEBELUM finalize — finalize menghapus WAV
+    dur = _frames(cands, str(meta.get("id", ""))) / 16000  # hitung SEBELUM finalize — finalize menghapus WAV
     durasi = indexmd.fmt_duration(dur)
     msg = (
         f"Ditemukan rekaman yatim dari sesi yang tidak selesai (id {meta['id']}, "
@@ -110,35 +110,50 @@ def _discard(cands: list[Path]) -> None:
 
 
 def _wav_paths(meta: dict) -> list[Path]:
-    """Union: glob tmp/<id>_mic.wav & tmp/<id>_sys.wav + wav_paths dari session
-    file (relatif diresolve thd home()/data/). Producer menulis `wav_paths: []`
-    saat start dan tidak pernah meng-update file — glob adalah sumber utama."""
+    """Urutan: segmen terurut per sumber (mic lalu sys) > wav legacy >
+    wav_paths session. Segmen yatim yang tidak di-manifest tetap ikut via glob."""
+    from . import recorder
+
     out: list[Path] = []
     tmp = paths.tmp_dir()
     jid = str(meta.get("id", ""))
-    for name in (f"{jid}_mic.wav", f"{jid}_sys.wav"):
-        p = tmp / name
-        if p.exists():
-            out.append(p)
+    for suf in ("_mic", "_sys"):
+        # Eksklusif per sumber: segmen menang; legacy lama hanya bila tak ada.
+        segs = recorder.segments_of(tmp / f"{jid}{suf}")
+        if segs:
+            out.extend(segs)
+            continue
+        legacy = tmp / f"{jid}{suf}.wav"
+        if legacy.exists():
+            out.append(legacy)
     for w in meta.get("wav_paths", []) or []:
         p = Path(w)
         p = p if p.is_absolute() else paths.home() / "data" / w
-        if p not in out:
+        # Jangan dobel-hitung file sumber yang sudah tercakup di atas.
+        if p not in out and not (
+            p.name.startswith(f"{jid}_mic") or p.name.startswith(f"{jid}_sys")
+        ):
             out.append(p)
     return out
 
 
-def _frames(cands: list[Path]) -> int:
-    import soundfile as sf
+def _frames(cands: list[Path], job_id: str = "") -> int:
+    """Total frame jalur terpanjang per sumber (bukan jumlah semua file).
 
-    total = 0
-    for w in cands:
-        if w.exists():
-            try:
-                total = max(total, sf.info(w).frames)
-            except Exception:
-                pass
-    return total
+    Klasifikasi pakai prefix persis `<id>_mic`/`<id>_sys` agar ID yang
+    kebetulan mengandung _mic/_sys tidak dobel dihitung."""
+    from . import recorder
+
+    jid = job_id
+    mic = [p for p in cands if jid and p.name.startswith(f"{jid}_mic")]
+    sys_ = [p for p in cands if jid and p.name.startswith(f"{jid}_sys")]
+    other = [p for p in cands if p not in mic and p not in sys_]
+    parts = [
+        recorder._total_frames(mic) if mic else 0,
+        recorder._total_frames(sys_) if sys_ else 0,
+        max((recorder._frames_of(p) for p in other), default=0),
+    ]
+    return max(parts)
 
 
 def _current_model() -> str:

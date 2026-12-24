@@ -196,35 +196,48 @@ def video_encode_argv(
 
 
 def merge_wavs_to_temp(wavs: list[Path], out: Path, block: int = 1 << 16) -> Path:
-    """Merge mono WAVs ke satu WAV stereo per blok — RAM tidak sebanding durasi."""
+    """Merge kanal logis (segmen disambung) ke satu WAV multi-kanal per blok.
+
+    Segmen milik satu sumber (mis. <id>_mic_000, _001) TIDAK boleh jadi kanal
+    terpisah — dipakai `finalizer.group_channels` agar urutan waktu benar."""
     import numpy as np
     import soundfile as sf
 
+    from .finalizer import group_channels
+
+    groups = group_channels(wavs)
     out.parent.mkdir(parents=True, exist_ok=True)
-    readers = []
-    try:
-        for wav in wavs:
-            readers.append(sf.SoundFile(str(wav), mode="r"))
-        samplerate = readers[0].samplerate
-        with sf.SoundFile(
-            str(out), mode="w", samplerate=samplerate,
-            channels=len(readers), subtype="PCM_16",
-        ) as target:
-            while True:
-                blocks = [reader.read(block, dtype="float32") for reader in readers]
-                if not any(len(b) for b in blocks):
-                    break
-                n = max(len(b) for b in blocks)
-                merged = np.zeros((n, len(blocks)), dtype=np.float32)
-                for i, b in enumerate(blocks):
-                    if b.ndim > 1:
-                        b = b.mean(axis=1)
-                    merged[: len(b), i] = b
-                target.write(merged)
-    finally:
-        for reader in readers:
-            reader.close()
+    readers = [_stream_group(g) for g in groups]
+    samplerate = sf.info(str(groups[0][0])).samplerate
+    with sf.SoundFile(
+        str(out), mode="w", samplerate=samplerate,
+        channels=len(groups), subtype="PCM_16",
+    ) as target:
+        while True:
+            blocks = []
+            for reader in readers:
+                try:
+                    blocks.append(next(reader))
+                except StopIteration:
+                    blocks.append(np.zeros(0, dtype=np.float32))
+            if not any(len(b) for b in blocks):
+                break
+            n = max(len(b) for b in blocks)
+            merged = np.zeros((n, len(blocks)), dtype=np.float32)
+            for i, b in enumerate(blocks):
+                if b.ndim > 1:
+                    b = b.mean(axis=1)
+                merged[: len(b), i] = b
+            target.write(merged)
     return out
+
+
+def _stream_group(group: list[Path]):
+    """Yield blok tetap dari segmen satu kanal — sisa blok dibawa antar file
+    (tanpa sisipan silence di batas segmen)."""
+    from .finalizer import _channel_reader
+
+    yield from _channel_reader(group)
 
 
 def verify_audio(path: Path | str, *, ffmpeg: str | None = None) -> bool:
@@ -242,32 +255,78 @@ def verify_audio(path: Path | str, *, ffmpeg: str | None = None) -> bool:
     return result.returncode == 0 and Path(path).exists()
 
 
+def _probe_duration(path: Path, *, ffprobe: str | None = None) -> float:
+    ffprobe = ffprobe or shutil.which("ffprobe")
+    if not ffprobe:
+        return 0.0
+    try:
+        out = subprocess.run(
+            [ffprobe, "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=30,
+        )
+        return float(out.stdout.strip())
+    except Exception:
+        return 0.0
+
+
+def _unlink_quietly(paths: list[Path]) -> None:
+    """Hapus sumber setelah verify; kegagalan (mis. file masih dipegang proses
+    rekam di Windows) TIDAK boleh menggagalkan job - output sudah valid."""
+    for p in paths:
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def encode_recording_aac(wavs: list[Path], out_stem: str, cfg: dict) -> Path:
-    """WAV → m4a/AAC langsung (tanpa perantara FLAC), verify lalu hapus WAV."""
+    """WAV -> m4a/AAC langsung (tanpa perantara FLAC), verify isi lalu hapus WAV.
+
+    Segmen satu sumber disambung sebagai satu kanal (bukan kanal paralel);
+    durasi output dibandingkan dengan sumber (fail-closed: probe gagal =
+    tolak) sebelum sumber dihapus."""
+    import soundfile as sf
+
+    from .finalizer import group_channels
+
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
-        raise MediaError("ffmpeg tidak ditemukan — install dengan: winget install ffmpeg")
+        raise MediaError("ffmpeg tidak ditemukan - install dengan: winget install ffmpeg")
     container = container_for(cfg)
     out = paths.recordings_dir() / f"{out_stem}.{container}"
     out.parent.mkdir(parents=True, exist_ok=True)
-    channels = 2 if len(wavs) > 1 else 1
+    groups = group_channels(wavs)
+    channels = min(2, len(groups))
+    # Expected dari header WAV (selalu tersedia), bukan ffprobe.
+    expected = max(
+        (sum(sf.info(str(q)).frames / sf.info(str(q)).samplerate for q in group) for group in groups),
+        default=0.0,
+    )
+    if expected <= 0:
+        raise MediaError("durasi sumber tidak terbaca - AAC dibatalkan, WAV tetap aman")
     merged: Path | None = None
-    src = wavs[0]
-    if len(wavs) > 1:
-        merged = paths.tmp_dir() / f"{out_stem}_merged.wav"
-        src = merge_wavs_to_temp(wavs, merged)
     try:
+        src = wavs[0]
+        if len(wavs) > 1 or len(groups) > 1:
+            merged = paths.tmp_dir() / f"{out_stem}_merged.wav"
+            src = merge_wavs_to_temp(wavs, merged)
         encode_aac(src, out, channels, ffmpeg=ffmpeg)
+        actual = _probe_duration(out)
         if not verify_audio(out, ffmpeg=ffmpeg):
             raise MediaError(f"output AAC gagal verify: {out.name}")
+        # Fail-closed: probe 0 = tidak diketahui = tolak (jangan hapus WAV).
+        if not actual or abs(actual - expected) > max(0.5, expected * 0.02):
+            raise MediaError(
+                f"durasi AAC menyimpang: {actual:.1f}s vs sumber {expected:.1f}s"
+            )
     except Exception:
         out.unlink(missing_ok=True)
         raise
     finally:
         if merged is not None:
             merged.unlink(missing_ok=True)
-    for wav in wavs:
-        wav.unlink(missing_ok=True)
+    _unlink_quietly(wavs)
     return out
 
 

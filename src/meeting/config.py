@@ -28,6 +28,7 @@ DEFAULTS: dict = {
     "per_job_memory_mb": 256,
     "thread_cap": 2,
     "flush_interval_sec": 5.0,
+    "segment_sec": 60.0,             # rotasi segmen WAV (crash hanya hilang segmen aktif)
     "gpu_mode": "auto",
     "analysis_device": "cpu",
     "codec": "opus",          # lossy VBR fallback when AAC/ffmpeg unavailable

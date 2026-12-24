@@ -49,6 +49,10 @@ meeting button             # tombol rekam melayang (tkinter)
 
 Hasil: `data/output/<id>/transcript.md` + `transcript.txt` + `meta.json`, `INDEX.md` di akar data, audio final di `data/recordings/` — tidak pernah dihapus otomatis. Transkripsi berjalan di background; terminal langsung bebas setelah rekam berhenti. Video besar: salin audio dulu tanpa re-encode (`ffmpeg -i in.mp4 -map 0:a:0 -vn -c:a copy out.m4a`) lalu transkrip `out.m4a` (~30× lebih kecil).
 
+### Keandalan rekam (gaya OBS)
+
+Rekaman ditulis sebagai **segmen WAV berputar** (`<id>_mic_000.wav`, `_001.wav`, …) alih-alih satu file raksasa: setiap segmen yang selesai ditutup utuh di disk, dan manifest `<id>_mic_segments.json` diperbarui tiap rotasi. Flush berkala (`flush_interval_sec`) membuat audio yang sudah ditulis bisa dibaca meski proses dibunuh mendadak (kill/force-quit): data tersimpan, hanya frame yang belum di-flush (≤ beberapa detik) yang hilang. **Catatan:** flush bukan `fsync` — pada mati listrik/BSOD, segmen terakhir yang belum ditutup mungkin hilang. Sesi yatim terdeteksi saat `meeting record`/`button` berikutnya dan ditawarkan pemulihan dari segmennya; segmen tidak pernah dihapus diam-diam — yang tersapu saat ID bertabrakan dipindahkan ke `tmp/discarded/`, dan finalisasi memverifikasi durasi output sebelum menghapus sumber. ID rekaman kini unik per detik + suffix acak sehingga rekaman berturut-turut tidak saling menimpa.
+
 ## Format & kualitas audio
 
 Input didukung langsung: `mp4`, `mkv`, `m4a`, `mp3`, `wav`, `flac`, `webm`, `ogg`, `opus`. Format lain dikonversi via ffmpeg bila terpasang.
@@ -80,6 +84,7 @@ Salin [`config.example.json`](config.example.json) → `config.json`, sesuaikan:
 | `codec` / `quality` | `opus` / `balanced` | jalur Opus/FLAC |
 | `max_workers` / `max_parallel_chunks` / `per_job_memory_mb` / `thread_cap` | `4` / `2` / `256` / `2` | konkurensi dibatasi CPU/RAM, cegah oversubscription |
 | `flush_interval_sec` | `5` | interval flush WAV saat merekam |
+| `segment_sec` | `60` | rotasi segmen WAV (gaya OBS); crash hanya kehilangan segmen aktif |
 | `gpu_mode` / `analysis_device` | `auto` / `cpu` | deteksi kapabilitas malas; `gpu` hanya untuk RMS audio (butuh CuPy), default CPU |
 | `sample_rate` / `channels` | `16000` / `auto` | jalur Opus |
 
